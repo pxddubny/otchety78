@@ -1,0 +1,17 @@
+digraph ERD {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.28; ranksep=0.75; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8];
+  edge [color="#444444", arrowtail=tee, arrowhead=crow, dir=both, penwidth=1.0];
+  label="ERD: чаты, участники и ключи чата"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "chats" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>chats</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">type</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">title</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">current_key_version</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">default_rights</TD></TR></TABLE>>];
+  "chat_key_versions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>chat_key_versions</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">chat_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">version</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR></TABLE>>];
+  "chat_key_envelopes" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>chat_key_envelopes</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">chat_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">key_version</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">recipient_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">wrapped_key</TD></TR></TABLE>>];
+  "chat_members" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>chat_members</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">chat_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">is_owner</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">can_send</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">unread_count</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">archived</TD></TR></TABLE>>];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "chats" -> "chat_key_versions" [label=" chat_id ", fontsize=7];
+  "chat_key_versions" -> "chat_key_envelopes" [label=" chat_id, key_version ", fontsize=7];
+  "users" -> "chat_key_envelopes" [label=" recipient_id ", fontsize=7];
+  "chats" -> "chat_members" [label=" chat_id ", fontsize=7];
+  "users" -> "chat_members" [label=" user_id ", fontsize=7];
+}

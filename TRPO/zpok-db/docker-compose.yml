@@ -1,0 +1,25 @@
+# Быстрый запуск БД в Docker: схема и начальные данные применяются при первом старте.
+#   docker compose up -d
+#   docker compose exec db psql -U zpok_owner -d zpok -f /verify.sql
+services:
+  db:
+    image: postgres:16
+    container_name: zpok-db
+    environment:
+      POSTGRES_DB: zpok
+      POSTGRES_USER: zpok_owner
+      POSTGRES_PASSWORD: change_me
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+      - ./verify.sql:/verify.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zpok_owner -d zpok"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  pgdata:

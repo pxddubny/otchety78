@@ -1,0 +1,444 @@
+// ERD: серверная БД ЗПОК (PostgreSQL)
+// Вставьте на https://dbdiagram.io/d
+
+Table roles {
+  id smallint [pk]
+  code text [not null, unique]
+  title text [not null]
+  rank integer [not null]
+  is_admin boolean [not null]
+  Note: 'Роли и их ранги (ранг 1 = высшая должность)'
+}
+
+Table users {
+  id uuid [pk]
+  role_id smallint
+  login text [not null]
+  last_name text [not null]
+  first_name text [not null]
+  middle_name text
+  department text [not null]
+  job_title text [not null]
+  email text
+  password_hash text [not null]
+  individual_limit integer
+  can_invite boolean [not null]
+  state user_state [not null]
+  creation_method user_creation_method [not null]
+  created_at timestamptz [not null]
+  activated_at timestamptz
+  Note: 'Учётные записи; заявитель хранится со статусом pending до решения администратора'
+}
+
+Table ip_allowlist {
+  id uuid [pk]
+  network cidr [not null, unique]
+  description text
+  created_by uuid [not null]
+  created_at timestamptz [not null]
+  Note: 'Белый список IP-подсетей для административных действий и приглашений'
+}
+
+Table security_settings {
+  name text [pk]
+  setting_value jsonb [not null]
+  description text
+  updated_by uuid
+  confirmed_by uuid
+  updated_at timestamptz [not null]
+  Note: 'Параметры политики безопасности; изменение подтверждает второй администратор'
+}
+
+Table invites {
+  id uuid [pk]
+  token_hash bytea [not null, unique]
+  type invite_type [not null]
+  state invite_state [not null]
+  department text [not null]
+  last_name text
+  first_name text
+  middle_name text
+  job_title text
+  email text
+  max_registrations integer [not null]
+  used_registrations integer [not null]
+  expires_at timestamptz [not null]
+  author_id uuid [not null]
+  created_at timestamptz [not null]
+  revoked_at timestamptz
+  Note: 'Приглашения (хранится только хэш токена)'
+}
+
+Table registration_requests {
+  id uuid [pk]
+  invite_id uuid [not null]
+  user_id uuid [not null, unique]
+  claimed_qualification text
+  ip inet [not null]
+  client_info text [not null]
+  state request_state [not null]
+  submitted_at timestamptz [not null]
+  reviewer_id uuid
+  reviewed_at timestamptz
+  reject_reason text
+  Note: 'Заявки на регистрацию, подаваемые по приглашению'
+}
+
+Table devices {
+  id uuid [pk]
+  user_id uuid [not null]
+  ik_enc_pub bytea [not null]
+  ik_sig_pub bytea [not null]
+  ik_auth_pub bytea [not null]
+  key_fingerprint bytea [not null]
+  client_version text [not null]
+  state device_state [not null]
+  bound_at timestamptz
+  last_seen_at timestamptz
+  revoked_at timestamptz
+  created_at timestamptz [not null]
+  Note: 'Устройства и открытые ключи личности; активное устройство одно на пользователя'
+}
+
+Table device_transfer_requests {
+  id uuid [pk]
+  user_id uuid [not null]
+  new_device_id uuid [not null, unique]
+  state request_state [not null]
+  ip inet [not null]
+  requested_at timestamptz [not null]
+  reviewer_id uuid
+  reviewed_at timestamptz
+  approval_expires_at timestamptz
+  Note: 'Заявки на перенос учётной записи на новое устройство'
+}
+
+Table key_backups {
+  user_id uuid [not null]
+  version integer [not null]
+  kdf_salt bytea [not null]
+  kdf_params jsonb [not null]
+  ciphertext bytea [not null]
+  mac bytea [not null]
+  uploaded_at timestamptz [not null]
+  indexes {
+    (user_id, version) [pk]
+  }
+  Note: 'Зашифрованный резервный набор ключей личности (версии)'
+}
+
+Table sessions {
+  id uuid [pk]
+  user_id uuid [not null]
+  device_id uuid [not null]
+  token_hash bytea [unique]
+  state session_state [not null]
+  started_at timestamptz [not null]
+  last_activity_at timestamptz [not null]
+  idle_expires_at timestamptz [not null]
+  absolute_expires_at timestamptz [not null]
+  sudo_until timestamptz
+  ended_at timestamptz
+  end_reason session_end_reason
+  Note: 'Серверные сессии (хранится хэш непрозрачного токена), sudo-режим'
+}
+
+Table login_challenges {
+  id uuid [pk]
+  user_id uuid [not null]
+  device_id uuid [not null]
+  session_id uuid [not null]
+  nonce bytea [not null, unique]
+  issued_at timestamptz [not null]
+  expires_at timestamptz [not null]
+  used_at timestamptz
+  Note: 'Одноразовые запросы подтверждения владения ключом личности'
+}
+
+Table login_attempts {
+  id bigint [pk]
+  user_id uuid
+  login_entered text [not null]
+  device_id uuid
+  ip inet [not null]
+  success boolean [not null]
+  attempted_at timestamptz [not null]
+  Note: 'Попытки входа для ограничения частоты и блокировки'
+}
+
+Table password_reset_tokens {
+  id uuid [pk]
+  user_id uuid [not null]
+  issued_by uuid [not null]
+  token_hash bytea [not null, unique]
+  issued_at timestamptz [not null]
+  expires_at timestamptz [not null]
+  used_at timestamptz
+  Note: 'Одноразовые токены сброса пароля, выпускаемые администратором'
+}
+
+Table admin_confirmations {
+  id uuid [pk]
+  action_type admin_action_type [not null]
+  initiator_id uuid [not null]
+  subject_user_id uuid
+  confirmer_id uuid
+  state request_state [not null]
+  payload jsonb
+  created_at timestamptz [not null]
+  resolved_at timestamptz
+  Note: 'Подтверждения административных действий вторым администратором (матрица Б.2)'
+}
+
+Table chats {
+  id uuid [pk]
+  type chat_type [not null]
+  title text
+  direct_user_low uuid
+  direct_user_high uuid
+  current_key_version integer
+  default_can_send boolean [not null]
+  default_can_react boolean [not null]
+  default_can_manage_rights boolean [not null]
+  default_can_delete_others boolean [not null]
+  created_by uuid [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (direct_user_low, direct_user_high) [unique]
+  }
+  Note: 'Личные чаты и группы'
+}
+
+Table chat_key_versions {
+  chat_id uuid [not null]
+  version integer [not null]
+  state key_version_state [not null]
+  created_by uuid [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (chat_id, version) [pk]
+  }
+  Note: 'Версии ключа чата (смена при изменении состава)'
+}
+
+Table chat_key_envelopes {
+  chat_id uuid [not null]
+  key_version integer [not null]
+  recipient_device_id uuid [not null]
+  recipient_id uuid [not null]
+  wrapped_key bytea [not null]
+  revoked boolean [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (chat_id, key_version, recipient_device_id) [pk]
+  }
+  Note: 'Ключ чата, завёрнутый открытым ключом устройства получателя'
+}
+
+Table chat_members {
+  chat_id uuid [not null]
+  user_id uuid [not null]
+  is_owner boolean [not null]
+  can_send boolean [not null]
+  can_react boolean [not null]
+  can_manage_rights boolean [not null]
+  can_delete_others boolean [not null]
+  unread_count integer [not null]
+  archived boolean [not null]
+  joined_at timestamptz [not null]
+  indexes {
+    (chat_id, user_id) [pk]
+  }
+  Note: 'Участники чата и их права'
+}
+
+Table messages {
+  id uuid [pk]
+  seq bigint [not null, unique]
+  chat_id uuid [not null]
+  author_id uuid [not null]
+  signer_device_id uuid [not null]
+  key_version integer [not null]
+  ciphertext bytea
+  mac bytea
+  signature bytea
+  is_forwarded boolean [not null]
+  sent_at timestamptz [not null]
+  deleted_at timestamptz
+  deleted_by uuid
+  Note: 'Сообщения: на сервере только шифртекст, имитовставка и подпись'
+}
+
+Table message_self_deletions {
+  message_id uuid [not null]
+  user_id uuid [not null]
+  deleted_at timestamptz [not null]
+  indexes {
+    (message_id, user_id) [pk]
+  }
+  Note: 'Удаление сообщения из своей истории (у остальных участников сообщение остаётся)'
+}
+
+Table attachments {
+  id uuid [pk]
+  message_id uuid [not null]
+  file_name_ciphertext bytea [not null]
+  content_type text [not null]
+  size_bytes bigint [not null]
+  wrapped_key bytea [not null]
+  mac bytea [not null]
+  storage_path text [not null, unique]
+  uploaded_at timestamptz [not null]
+  Note: 'Вложения: метаданные, ключ вложения и путь к зашифрованному файлу'
+}
+
+Table message_receipts {
+  message_id uuid [not null]
+  user_id uuid [not null]
+  delivered_at timestamptz
+  read_at timestamptz
+  indexes {
+    (message_id, user_id) [pk]
+  }
+  Note: 'Квитанции доставки и прочтения по каждому получателю'
+}
+
+Table message_reactions {
+  message_id uuid [not null]
+  user_id uuid [not null]
+  reaction text [not null]
+  created_at timestamptz [not null]
+  indexes {
+    (message_id, user_id, reaction) [pk]
+  }
+  Note: 'Реакции участников на сообщения'
+}
+
+Table notifications {
+  id uuid [pk]
+  recipient_id uuid [not null]
+  event_type notification_event [not null]
+  related_chat_id uuid
+  related_object_id uuid
+  created_at timestamptz [not null]
+  delivered_at timestamptz
+  Note: 'Уведомления пользователям и администраторам'
+}
+
+Table journal_events {
+  id bigint [pk]
+  occurred_at timestamptz [not null]
+  actor_kind journal_actor_kind [not null]
+  actor_id uuid
+  action journal_action [not null]
+  subject_user_id uuid
+  object_type text
+  object_id uuid
+  session_id uuid
+  ip inet
+  details jsonb
+  prev_hash bytea
+  entry_hash bytea [not null]
+  Note: 'Неизменяемый журнал действий с цепочкой хэшей'
+}
+
+Table technical_events {
+  id bigint [pk]
+  occurred_at timestamptz [not null]
+  component text [not null]
+  severity event_severity [not null]
+  message text [not null]
+  details jsonb
+  Note: 'Журнал технических событий и ошибок компонентов'
+}
+
+Ref: users.role_id > roles.id
+Ref: ip_allowlist.created_by > users.id
+Ref: security_settings.updated_by > users.id
+Ref: security_settings.confirmed_by > users.id
+Ref: invites.author_id > users.id
+Ref: registration_requests.invite_id > invites.id
+Ref: registration_requests.user_id - users.id
+Ref: registration_requests.reviewer_id > users.id
+Ref: devices.user_id > users.id
+Ref: device_transfer_requests.user_id > users.id
+Ref: device_transfer_requests.new_device_id - devices.id
+Ref: device_transfer_requests.reviewer_id > users.id
+Ref: key_backups.user_id > users.id
+Ref: sessions.user_id > users.id
+Ref: sessions.device_id > devices.id
+Ref: login_challenges.user_id > users.id
+Ref: login_challenges.device_id > devices.id
+Ref: login_challenges.session_id > sessions.id
+Ref: login_attempts.user_id > users.id
+Ref: login_attempts.device_id > devices.id
+Ref: password_reset_tokens.user_id > users.id
+Ref: password_reset_tokens.issued_by > users.id
+Ref: admin_confirmations.initiator_id > users.id
+Ref: admin_confirmations.subject_user_id > users.id
+Ref: admin_confirmations.confirmer_id > users.id
+Ref: chats.created_by > users.id
+Ref: chats.direct_user_low > users.id
+Ref: chats.direct_user_high > users.id
+Ref: chats.(id, current_key_version) > chat_key_versions.(chat_id, version)
+Ref: chat_key_versions.chat_id > chats.id
+Ref: chat_key_versions.created_by > users.id
+Ref: chat_key_envelopes.(chat_id, key_version) > chat_key_versions.(chat_id, version)
+Ref: chat_key_envelopes.recipient_device_id > devices.id
+Ref: chat_key_envelopes.recipient_id > users.id
+Ref: chat_members.chat_id > chats.id
+Ref: chat_members.user_id > users.id
+Ref: messages.chat_id > chats.id
+Ref: messages.author_id > users.id
+Ref: messages.signer_device_id > devices.id
+Ref: messages.(chat_id, key_version) > chat_key_versions.(chat_id, version)
+Ref: messages.deleted_by > users.id
+Ref: message_self_deletions.message_id > messages.id
+Ref: message_self_deletions.user_id > users.id
+Ref: attachments.message_id > messages.id
+Ref: message_receipts.message_id > messages.id
+Ref: message_receipts.user_id > users.id
+Ref: message_reactions.message_id > messages.id
+Ref: message_reactions.user_id > users.id
+Ref: notifications.recipient_id > users.id
+Ref: notifications.related_chat_id > chats.id
+Ref: journal_events.actor_id > users.id
+Ref: journal_events.subject_user_id > users.id
+Ref: journal_events.session_id > sessions.id
+
+TableGroup "Учётные записи и доступ" {
+  roles
+  users
+  ip_allowlist
+  security_settings
+  invites
+  registration_requests
+  password_reset_tokens
+  admin_confirmations
+}
+TableGroup "Устройства и сессии" {
+  devices
+  device_transfer_requests
+  key_backups
+  sessions
+  login_challenges
+  login_attempts
+}
+TableGroup "Чаты и ключи" {
+  chats
+  chat_members
+  chat_key_versions
+  chat_key_envelopes
+}
+TableGroup "Сообщения" {
+  messages
+  message_self_deletions
+  attachments
+  message_receipts
+  message_reactions
+  notifications
+}
+TableGroup "Журналы" {
+  journal_events
+  technical_events
+}

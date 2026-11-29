@@ -1,0 +1,31 @@
+digraph IDEF1X {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.18; ranksep=0.45; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8, margin="-0.06,-0.06"];
+  edge [color="#333333", penwidth=1.0, fontname="DejaVu Sans", fontsize=7, arrowsize=0.45];
+  label="IDEF1X: чаты, сообщения, уведомления"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "chats" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>chats</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>];
+  "chat_key_versions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>chat_key_versions</B></TD></TR><HR/><TR><TD ALIGN="LEFT">chat_id (FK)</TD></TR><TR><TD ALIGN="LEFT">version</TD></TR></TABLE>>];
+  "chat_key_envelopes" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>chat_key_envelopes</B></TD></TR><HR/><TR><TD ALIGN="LEFT">chat_id (FK)</TD></TR><TR><TD ALIGN="LEFT">key_version</TD></TR><TR><TD ALIGN="LEFT">recipient_id (FK)</TD></TR></TABLE>>];
+  "chat_members" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>chat_members</B></TD></TR><HR/><TR><TD ALIGN="LEFT">chat_id (FK)</TD></TR><TR><TD ALIGN="LEFT">user_id (FK)</TD></TR></TABLE>>];
+  "messages" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>messages</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>];
+  "attachments" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>attachments</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>];
+  "message_receipts" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>message_receipts</B></TD></TR><HR/><TR><TD ALIGN="LEFT">message_id (FK)</TD></TR><TR><TD ALIGN="LEFT">user_id (FK)</TD></TR></TABLE>>];
+  "message_reactions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>message_reactions</B></TD></TR><HR/><TR><TD ALIGN="LEFT">message_id (FK)</TD></TR><TR><TD ALIGN="LEFT">user_id (FK)</TD></TR><TR><TD ALIGN="LEFT">reaction</TD></TR></TABLE>>];
+  "notifications" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>notifications</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>];
+  "journal_events" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#e6e6e6"><B>journal_events</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="3"><TR><TD BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "chats" -> "chat_key_versions" [arrowhead=dot, style=solid, label=" 1:N "];
+  "chat_key_versions" -> "chat_key_envelopes" [arrowhead=dot, style=solid, label=" 1:N "];
+  "chats" -> "chat_members" [arrowhead=dot, style=solid, label=" 1:N "];
+  "users" -> "chat_members" [arrowhead=dot, style=solid, label=" 1:N "];
+  "messages" -> "message_receipts" [arrowhead=dot, style=solid, label=" 1:N "];
+  "messages" -> "message_reactions" [arrowhead=dot, style=solid, label=" 1:N "];
+  "messages" -> "attachments" [arrowhead=none, style=dashed, label=" 1:N "];
+  "chats" -> "messages" [arrowhead=none, style=dashed, label=" 1:N "];
+  "users" -> "messages" [arrowhead=none, style=dashed, label=" 1:N "];
+  "chat_key_versions" -> "messages" [arrowhead=none, style=dashed, label=" 1:N "];
+  "users" -> "notifications" [arrowhead=none, style=dashed, label=" 1:N "];
+  "chats" -> "notifications" [arrowhead=none, style=dashed, label=" 1:N "];
+  "users" -> "journal_events" [arrowhead=none, style=dashed, label=" 1:N "];
+}

@@ -1,0 +1,381 @@
+' серверная БД ЗПОК (PostgreSQL)
+' Вставьте на https://www.plantuml.com/plantuml/uml
+@startuml
+title IDEF1X: серверная БД ЗПОК (PostgreSQL)
+hide circle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam defaultFontName DejaVu Sans
+left to right direction
+
+package "Учётные записи и доступ" {
+  entity roles {
+    * id : smallint <<PK>>
+    --
+    * code : text
+    * title : text
+    * rank : integer
+    * is_admin : boolean
+  }
+  entity users {
+    * id : uuid <<PK>>
+    --
+    role_id : smallint <<FK>>
+    * login : text
+    * last_name : text
+    * first_name : text
+    middle_name : text
+    * department : text
+    * job_title : text
+    email : text
+    * password_hash : text
+    individual_limit : integer
+    * can_invite : boolean
+    * state : user_state
+    * creation_method : user_creation_method
+    * created_at : timestamptz
+    activated_at : timestamptz
+  }
+  entity ip_allowlist {
+    * id : uuid <<PK>>
+    --
+    * network : cidr
+    description : text
+    * created_by : uuid <<FK>>
+    * created_at : timestamptz
+  }
+  entity security_settings {
+    * name : text <<PK>>
+    --
+    * setting_value : jsonb
+    description : text
+    updated_by : uuid <<FK>>
+    confirmed_by : uuid <<FK>>
+    * updated_at : timestamptz
+  }
+  entity invites {
+    * id : uuid <<PK>>
+    --
+    * token_hash : bytea
+    * type : invite_type
+    * state : invite_state
+    * department : text
+    last_name : text
+    first_name : text
+    middle_name : text
+    job_title : text
+    email : text
+    * max_registrations : integer
+    * used_registrations : integer
+    * expires_at : timestamptz
+    * author_id : uuid <<FK>>
+    * created_at : timestamptz
+    revoked_at : timestamptz
+  }
+  entity registration_requests {
+    * id : uuid <<PK>>
+    --
+    * invite_id : uuid <<FK>>
+    * user_id : uuid <<FK>>
+    claimed_qualification : text
+    * ip : inet
+    * client_info : text
+    * state : request_state
+    * submitted_at : timestamptz
+    reviewer_id : uuid <<FK>>
+    reviewed_at : timestamptz
+    reject_reason : text
+  }
+  entity password_reset_tokens {
+    * id : uuid <<PK>>
+    --
+    * user_id : uuid <<FK>>
+    * issued_by : uuid <<FK>>
+    * token_hash : bytea
+    * issued_at : timestamptz
+    * expires_at : timestamptz
+    used_at : timestamptz
+  }
+  entity admin_confirmations {
+    * id : uuid <<PK>>
+    --
+    * action_type : admin_action_type
+    * initiator_id : uuid <<FK>>
+    subject_user_id : uuid <<FK>>
+    confirmer_id : uuid <<FK>>
+    * state : request_state
+    payload : jsonb
+    * created_at : timestamptz
+    resolved_at : timestamptz
+  }
+}
+
+package "Устройства и сессии" {
+  entity devices {
+    * id : uuid <<PK>>
+    --
+    * user_id : uuid <<FK>>
+    * ik_enc_pub : bytea
+    * ik_sig_pub : bytea
+    * ik_auth_pub : bytea
+    * key_fingerprint : bytea
+    * client_version : text
+    * state : device_state
+    bound_at : timestamptz
+    last_seen_at : timestamptz
+    revoked_at : timestamptz
+    * created_at : timestamptz
+  }
+  entity device_transfer_requests {
+    * id : uuid <<PK>>
+    --
+    * user_id : uuid <<FK>>
+    * new_device_id : uuid <<FK>>
+    * state : request_state
+    * ip : inet
+    * requested_at : timestamptz
+    reviewer_id : uuid <<FK>>
+    reviewed_at : timestamptz
+    approval_expires_at : timestamptz
+  }
+  entity key_backups <<зависимая>> #E8F0FA {
+    * user_id : uuid <<PK,FK>>
+    * version : integer <<PK>>
+    --
+    * kdf_salt : bytea
+    * kdf_params : jsonb
+    * ciphertext : bytea
+    * mac : bytea
+    * uploaded_at : timestamptz
+  }
+  entity sessions {
+    * id : uuid <<PK>>
+    --
+    * user_id : uuid <<FK>>
+    * device_id : uuid <<FK>>
+    token_hash : bytea
+    * state : session_state
+    * started_at : timestamptz
+    * last_activity_at : timestamptz
+    * idle_expires_at : timestamptz
+    * absolute_expires_at : timestamptz
+    sudo_until : timestamptz
+    ended_at : timestamptz
+    end_reason : session_end_reason
+  }
+  entity login_challenges {
+    * id : uuid <<PK>>
+    --
+    * user_id : uuid <<FK>>
+    * device_id : uuid <<FK>>
+    * session_id : uuid <<FK>>
+    * nonce : bytea
+    * issued_at : timestamptz
+    * expires_at : timestamptz
+    used_at : timestamptz
+  }
+  entity login_attempts {
+    * id : bigint <<PK>>
+    --
+    user_id : uuid <<FK>>
+    * login_entered : text
+    device_id : uuid <<FK>>
+    * ip : inet
+    * success : boolean
+    * attempted_at : timestamptz
+  }
+}
+
+package "Чаты и ключи" {
+  entity chats {
+    * id : uuid <<PK,FK>>
+    --
+    * type : chat_type
+    title : text
+    direct_user_low : uuid <<FK>>
+    direct_user_high : uuid <<FK>>
+    current_key_version : integer <<FK>>
+    * default_can_send : boolean
+    * default_can_react : boolean
+    * default_can_manage_rights : boolean
+    * default_can_delete_others : boolean
+    * created_by : uuid <<FK>>
+    * created_at : timestamptz
+  }
+  entity chat_members <<зависимая>> #E8F0FA {
+    * chat_id : uuid <<PK,FK>>
+    * user_id : uuid <<PK,FK>>
+    --
+    * is_owner : boolean
+    * can_send : boolean
+    * can_react : boolean
+    * can_manage_rights : boolean
+    * can_delete_others : boolean
+    * unread_count : integer
+    * archived : boolean
+    * joined_at : timestamptz
+  }
+  entity chat_key_versions <<зависимая>> #E8F0FA {
+    * chat_id : uuid <<PK,FK>>
+    * version : integer <<PK>>
+    --
+    * state : key_version_state
+    * created_by : uuid <<FK>>
+    * created_at : timestamptz
+  }
+  entity chat_key_envelopes <<зависимая>> #E8F0FA {
+    * chat_id : uuid <<PK,FK>>
+    * key_version : integer <<PK,FK>>
+    * recipient_device_id : uuid <<PK,FK>>
+    --
+    * recipient_id : uuid <<FK>>
+    * wrapped_key : bytea
+    * revoked : boolean
+    * created_at : timestamptz
+  }
+}
+
+package "Сообщения" {
+  entity messages {
+    * id : uuid <<PK>>
+    --
+    * seq : bigint
+    * chat_id : uuid <<FK>>
+    * author_id : uuid <<FK>>
+    * signer_device_id : uuid <<FK>>
+    * key_version : integer <<FK>>
+    ciphertext : bytea
+    mac : bytea
+    signature : bytea
+    * is_forwarded : boolean
+    * sent_at : timestamptz
+    deleted_at : timestamptz
+    deleted_by : uuid <<FK>>
+  }
+  entity message_self_deletions <<зависимая>> #E8F0FA {
+    * message_id : uuid <<PK,FK>>
+    * user_id : uuid <<PK,FK>>
+    --
+    * deleted_at : timestamptz
+  }
+  entity attachments {
+    * id : uuid <<PK>>
+    --
+    * message_id : uuid <<FK>>
+    * file_name_ciphertext : bytea
+    * content_type : text
+    * size_bytes : bigint
+    * wrapped_key : bytea
+    * mac : bytea
+    * storage_path : text
+    * uploaded_at : timestamptz
+  }
+  entity message_receipts <<зависимая>> #E8F0FA {
+    * message_id : uuid <<PK,FK>>
+    * user_id : uuid <<PK,FK>>
+    --
+    delivered_at : timestamptz
+    read_at : timestamptz
+  }
+  entity message_reactions <<зависимая>> #E8F0FA {
+    * message_id : uuid <<PK,FK>>
+    * user_id : uuid <<PK,FK>>
+    * reaction : text <<PK>>
+    --
+    * created_at : timestamptz
+  }
+  entity notifications {
+    * id : uuid <<PK>>
+    --
+    * recipient_id : uuid <<FK>>
+    * event_type : notification_event
+    related_chat_id : uuid <<FK>>
+    related_object_id : uuid
+    * created_at : timestamptz
+    delivered_at : timestamptz
+  }
+}
+
+package "Журналы" {
+  entity journal_events {
+    * id : bigint <<PK>>
+    --
+    * occurred_at : timestamptz
+    * actor_kind : journal_actor_kind
+    actor_id : uuid <<FK>>
+    * action : journal_action
+    subject_user_id : uuid <<FK>>
+    object_type : text
+    object_id : uuid
+    session_id : uuid <<FK>>
+    ip : inet
+    details : jsonb
+    prev_hash : bytea
+    * entry_hash : bytea
+  }
+  entity technical_events {
+    * id : bigint <<PK>>
+    --
+    * occurred_at : timestamptz
+    * component : text
+    * severity : event_severity
+    * message : text
+    details : jsonb
+  }
+}
+
+roles |o..o{ users : role_id
+users ||..o{ ip_allowlist : created_by
+users |o..o{ security_settings : updated_by
+users |o..o{ security_settings : confirmed_by
+users ||..o{ invites : author_id
+invites ||..o{ registration_requests : invite_id
+users ||..o| registration_requests : user_id
+users |o..o{ registration_requests : reviewer_id
+users ||..o{ devices : user_id
+users ||..o{ device_transfer_requests : user_id
+devices ||..o| device_transfer_requests : new_device_id
+users |o..o{ device_transfer_requests : reviewer_id
+users ||--o{ key_backups : user_id
+users ||..o{ sessions : user_id
+devices ||..o{ sessions : device_id
+users ||..o{ login_challenges : user_id
+devices ||..o{ login_challenges : device_id
+sessions ||..o{ login_challenges : session_id
+users |o..o{ login_attempts : user_id
+devices |o..o{ login_attempts : device_id
+users ||..o{ password_reset_tokens : user_id
+users ||..o{ password_reset_tokens : issued_by
+users ||..o{ admin_confirmations : initiator_id
+users |o..o{ admin_confirmations : subject_user_id
+users |o..o{ admin_confirmations : confirmer_id
+users ||..o{ chats : created_by
+users |o..o{ chats : direct_user_low
+users |o..o{ chats : direct_user_high
+chat_key_versions |o..o{ chats : id, current_key_version
+chats ||--o{ chat_key_versions : chat_id
+users ||..o{ chat_key_versions : created_by
+chat_key_versions ||--o{ chat_key_envelopes : chat_id, key_version
+devices ||--o{ chat_key_envelopes : recipient_device_id
+users ||..o{ chat_key_envelopes : recipient_id
+chats ||--o{ chat_members : chat_id
+users ||--o{ chat_members : user_id
+chats ||..o{ messages : chat_id
+users ||..o{ messages : author_id
+devices ||..o{ messages : signer_device_id
+chat_key_versions ||..o{ messages : chat_id, key_version
+users |o..o{ messages : deleted_by
+messages ||--o{ message_self_deletions : message_id
+users ||--o{ message_self_deletions : user_id
+messages ||..o{ attachments : message_id
+messages ||--o{ message_receipts : message_id
+users ||--o{ message_receipts : user_id
+messages ||--o{ message_reactions : message_id
+users ||--o{ message_reactions : user_id
+users ||..o{ notifications : recipient_id
+chats |o..o{ notifications : related_chat_id
+users |o..o{ journal_events : actor_id
+users |o..o{ journal_events : subject_user_id
+sessions |o..o{ journal_events : session_id
+@enduml

@@ -1,0 +1,13 @@
+digraph ERD {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.28; ranksep=0.75; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8];
+  edge [color="#444444", arrowtail=tee, arrowhead=crow, dir=both, penwidth=1.0];
+  label="ERD: приглашения и заявки"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "invites" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>invites</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">token_hash</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">type</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">expires_at</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">author_id</TD></TR></TABLE>>];
+  "registration_requests" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>registration_requests</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">invite_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">login</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">reviewer_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">created_user_id</TD></TR></TABLE>>];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "users" -> "invites" [label=" author_id ", fontsize=7];
+  "invites" -> "registration_requests" [label=" invite_id ", fontsize=7];
+  "users" -> "registration_requests" [label=" reviewer_id, created_user_id ", fontsize=7];
+}

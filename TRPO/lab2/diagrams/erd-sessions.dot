@@ -1,0 +1,18 @@
+digraph ERD {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.28; ranksep=0.75; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8];
+  edge [color="#444444", arrowtail=tee, arrowhead=crow, dir=both, penwidth=1.0];
+  label="ERD: сессии и ключи"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "sessions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>sessions</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">device_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">token_hash</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">expires_at</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">sudo_until</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR></TABLE>>];
+  "login_challenges" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>login_challenges</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">device_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">session_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">nonce</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">used_at</TD></TR></TABLE>>];
+  "key_backups" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>key_backups</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">version</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ciphertext</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">mac</TD></TR></TABLE>>];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "devices" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>devices</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "users" -> "sessions" [label=" user_id ", fontsize=7];
+  "devices" -> "sessions" [label=" device_id ", fontsize=7];
+  "users" -> "login_challenges" [label=" user_id ", fontsize=7];
+  "devices" -> "login_challenges" [label=" device_id ", fontsize=7];
+  "sessions" -> "login_challenges" [label=" session_id ", fontsize=7];
+  "users" -> "key_backups" [label=" user_id ", fontsize=7];
+}

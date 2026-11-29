@@ -1,0 +1,19 @@
+digraph ERD {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.28; ranksep=0.75; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8];
+  edge [color="#444444", arrowtail=tee, arrowhead=crow, dir=both, penwidth=1.0];
+  label="ERD: устройства и попытки входа"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "devices" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>devices</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ik_enc_pub</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ik_sig_pub</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ik_auth_pub</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">revoked_at</TD></TR></TABLE>>];
+  "device_transfer_requests" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>device_transfer_requests</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">new_device_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">reviewer_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR></TABLE>>];
+  "login_attempts" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>login_attempts</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">device_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ip</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">success</TD></TR></TABLE>>];
+  "ip_allowlist" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>ip_allowlist</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">network</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">created_by</TD></TR></TABLE>>];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "users" -> "devices" [label=" user_id ", fontsize=7];
+  "users" -> "device_transfer_requests" [label=" user_id ", fontsize=7];
+  "devices" -> "device_transfer_requests" [label=" new_device_id ", fontsize=7];
+  "users" -> "device_transfer_requests" [label=" reviewer_id ", fontsize=7];
+  "users" -> "login_attempts" [label=" user_id ", fontsize=7];
+  "devices" -> "login_attempts" [label=" device_id ", fontsize=7];
+  "users" -> "ip_allowlist" [label=" created_by ", fontsize=7];
+}

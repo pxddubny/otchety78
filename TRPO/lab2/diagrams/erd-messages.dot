@@ -1,0 +1,27 @@
+digraph ERD {
+  rankdir=LR; dpi=200; bgcolor="white"; splines=spline;
+  nodesep=0.28; ranksep=0.75; pad=0.15;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=8];
+  edge [color="#444444", arrowtail=tee, arrowhead=crow, dir=both, penwidth=1.0];
+  label="ERD: сообщения, уведомления, журнал"; labelloc=t; fontsize=11; fontname="DejaVu Sans";
+  "messages" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>messages</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">chat_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">author_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">key_version</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ciphertext</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">signature</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">sent_at</TD></TR></TABLE>>];
+  "attachments" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>attachments</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">message_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">file_name</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">size_bytes</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">storage_path</TD></TR></TABLE>>];
+  "message_receipts" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>message_receipts</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">message_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">read_at</TD></TR></TABLE>>];
+  "message_reactions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>message_reactions</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">message_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">user_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">reaction</TD></TR></TABLE>>];
+  "notifications" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>notifications</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">recipient_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">event_type</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">related_chat_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">state</TD></TR></TABLE>>];
+  "journal_events" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#e6e6e6"><B>journal_events</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">FK</FONT></TD><TD ALIGN="LEFT">actor_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">action</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">subject_id</TD></TR><TR><TD ALIGN="LEFT"> </TD><TD ALIGN="LEFT">ip</TD></TR></TABLE>>];
+  "chats" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>chats</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "users" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>users</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">id</TD></TR></TABLE>>, style=dashed];
+  "chat_key_versions" [label=<<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2"><TR><TD COLSPAN="2" BGCOLOR="#f0f0f0"><B>chat_key_versions</B></TD></TR><HR/><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK,FK</FONT></TD><TD ALIGN="LEFT">chat_id</TD></TR><TR><TD ALIGN="LEFT"><FONT COLOR="#888888">PK</FONT></TD><TD ALIGN="LEFT">version</TD></TR></TABLE>>, style=dashed];
+  "chats" -> "messages" [label=" chat_id ", fontsize=7];
+  "users" -> "messages" [label=" author_id ", fontsize=7];
+  "chat_key_versions" -> "messages" [label=" chat_id, key_version ", fontsize=7];
+  "messages" -> "attachments" [label=" message_id ", fontsize=7];
+  "messages" -> "message_receipts" [label=" message_id ", fontsize=7];
+  "users" -> "message_receipts" [label=" user_id ", fontsize=7];
+  "messages" -> "message_reactions" [label=" message_id ", fontsize=7];
+  "users" -> "message_reactions" [label=" user_id ", fontsize=7];
+  "users" -> "notifications" [label=" recipient_id ", fontsize=7];
+  "chats" -> "notifications" [label=" related_chat_id ", fontsize=7];
+  "users" -> "journal_events" [label=" actor_id ", fontsize=7];
+}
