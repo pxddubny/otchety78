@@ -1,0 +1,201 @@
+' локальная БД клиента ЗПОК (SQLite)
+' Вставьте на https://www.plantuml.com/plantuml/uml
+@startuml
+title IDEF1X: локальная БД клиента ЗПОК (SQLite)
+hide circle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam defaultFontName DejaVu Sans
+left to right direction
+
+package "Известные пользователи" {
+  entity known_users {
+    * user_id : text <<PK>>
+    --
+    * login : text
+    * display_name : text
+    department : text
+    job_title : text
+    role_rank : integer
+    * state : text
+    * updated_at : text
+  }
+  entity known_user_keys <<зависимая>> #E8F0FA {
+    * user_id : text <<PK,FK>>
+    * device_id : text <<PK>>
+    --
+    * ik_enc_pub : blob
+    * ik_sig_pub : blob
+    * fingerprint : blob
+    * state : text
+    * first_seen_at : text
+    verified_at : text
+  }
+  entity key_change_alerts {
+    * id : integer <<PK>>
+    --
+    * user_id : text <<FK>>
+    old_fingerprint : blob
+    * new_fingerprint : blob
+    * detected_at : text
+    acknowledged_at : text
+  }
+}
+
+package "Учётная запись и ключи личности" {
+  entity account {
+    * id : integer <<PK>>
+    --
+    * user_id : text <<FK>>
+    * device_id : text
+    * server_url : text
+    server_cert_fingerprint : blob
+    * last_event_id : integer
+    * created_at : text
+  }
+  entity account_settings <<зависимая>> #E8F0FA {
+    * account_id : integer <<PK,FK>>
+    * name : text <<PK>>
+    --
+    * setting_value : text
+  }
+  entity identity_keys <<зависимая>> #E8F0FA {
+    * account_id : integer <<PK,FK>>
+    * kind : text <<PK>>
+    --
+    * public_key : blob
+    * private_key : blob
+    * created_at : text
+  }
+}
+
+package "Чаты" {
+  entity chats {
+    * chat_id : text <<PK>>
+    --
+    * type : text
+    title : text
+    current_key_version : integer
+    * unread_count : integer
+    * archived : integer
+    * last_seq : integer
+    last_message_at : text
+    * joined_at : text
+  }
+  entity chat_members <<зависимая>> #E8F0FA {
+    * chat_id : text <<PK,FK>>
+    * user_id : text <<PK,FK>>
+    --
+    * is_owner : integer
+    * can_send : integer
+    * can_react : integer
+    * can_manage_rights : integer
+    * can_delete_others : integer
+    * joined_at : text
+  }
+  entity chat_keys <<зависимая>> #E8F0FA {
+    * chat_id : text <<PK,FK>>
+    * version : integer <<PK>>
+    --
+    * chat_key : blob
+    * state : text
+    * received_at : text
+  }
+}
+
+package "Сообщения" {
+  entity messages {
+    * local_id : integer <<PK>>
+    --
+    * message_id : text
+    * chat_id : text <<FK>>
+    seq : integer
+    * author_id : text <<FK>>
+    * key_version : integer <<FK>>
+    body : text
+    * state : text
+    * is_forwarded : integer
+    signature_valid : integer
+    * sent_at : text
+    deleted_at : text
+    self_deleted_at : text
+  }
+  entity messages_fts <<зависимая>> #E8F0FA {
+    * rowid : integer <<PK,FK>>
+    --
+    body : text
+  }
+  entity attachments {
+    * attachment_id : text <<PK>>
+    --
+    * message_id : text <<FK>>
+    * file_name : text
+    * content_type : text
+    * size_bytes : integer
+    * attachment_key : blob
+    local_path : text
+    * download_state : text
+    mac_valid : integer
+    * created_at : text
+  }
+  entity message_receipts <<зависимая>> #E8F0FA {
+    * message_id : text <<PK,FK>>
+    * user_id : text <<PK,FK>>
+    --
+    delivered_at : text
+    read_at : text
+  }
+  entity message_reactions <<зависимая>> #E8F0FA {
+    * message_id : text <<PK,FK>>
+    * user_id : text <<PK,FK>>
+    * reaction : text <<PK>>
+  }
+}
+
+package "Очередь и уведомления" {
+  entity outbox {
+    * id : integer <<PK>>
+    --
+    * kind : text
+    message_id : text <<FK>>
+    * payload : blob
+    * attempts : integer
+    next_attempt_at : text
+    last_error : text
+    * created_at : text
+  }
+  entity local_notifications {
+    * id : integer <<PK>>
+    --
+    * event_type : text
+    chat_id : text <<FK>>
+    message_id : text <<FK>>
+    * title : text
+    * created_at : text
+    shown_at : text
+    read_at : text
+  }
+}
+
+known_users ||--o{ known_user_keys : user_id
+known_users ||..o{ key_change_alerts : user_id
+known_users ||..o| account : user_id
+account ||--o{ account_settings : account_id
+account ||--o{ identity_keys : account_id
+chats ||--o{ chat_keys : chat_id
+chats ||--o{ chat_members : chat_id
+known_users ||--o{ chat_members : user_id
+chats ||..o{ messages : chat_id
+known_users ||..o{ messages : author_id
+chat_keys ||..o{ messages : chat_id, key_version
+messages ||..o{ attachments : message_id
+messages ||--o{ message_receipts : message_id
+known_users ||--o{ message_receipts : user_id
+messages ||--o{ message_reactions : message_id
+known_users ||--o{ message_reactions : user_id
+messages |o..o{ outbox : message_id
+chats |o..o{ local_notifications : chat_id
+messages |o..o{ local_notifications : message_id
+messages ||--o| messages_fts : rowid
+@enduml

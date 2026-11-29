@@ -1,35 +1,38 @@
 // Ведомость курсового проекта (по примеру examples/listOfDocuments).
 #import "/lib/stp2024.typ"
 
+// Номер на ведомости не печатается (как на титульном листе).
+#set page(numbering: none)
+
 #let main-table-conf = (
   documents: (
     (section-title: "Текстовые документы"),
     (
       code: "БГУИР КП 6-05-0612-02 013 ПЗ",
-      name-lines: ("Пояснительная записка",),
-      note: "74 с.",
+      name-lines: ("Пояснительная", "записка"),
+      note: "54 с.",
     ),
     (section-title: "Графические документы"),
     (
       code: "БГУИР.05061202.013.01",
-      name-lines: ("Схема базы данных",),
-      note: "Формат А4",
+      name-lines: ("Схема базы", "данных"),
+      note: "1 л., А4",
     ),
     (
       code: "БГУИР.05061202.013.02",
-      name-lines: ("UML usecase диаграмма",),
-      note: "Формат А4",
+      name-lines: ("UML usecase", "диаграмма"),
+      note: "1 л., А4",
     ),
     (
       code: "БГУИР.05061202.013.03",
-      name-lines: ("Схема алгоритма обработки данных",),
-      note: "Формат А4",
+      name-lines: ("Схема алгоритма", "обработки данных"),
+      note: "1 л., А4",
     ),
   ),
 )
 
 #let left-table-conf = (
-  left-doc-number: "БГУИР КП 6-05-0612-02 013 ПЗ",
+  left-doc-number: "05061202.013",
 )
 
 #let footer-table-conf = (
@@ -37,7 +40,6 @@
   title: (
     "Проектирование базы данных",
     "для защищённой платформы",
-    "оперативных коммуникаций",
   ),
   doc-type: "Ведомость курсового проекта",
   developer: "Поддерегин",
@@ -45,8 +47,8 @@
   norm-control: "Новицкая",
   approver: "Сиротко",
   lit: "Т",
-  current-page: "74",
-  total-pages: "74",
+  current-page: "54",
+  total-pages: "54",
   department: "Кафедра информатики",
   group: "353505",
 )

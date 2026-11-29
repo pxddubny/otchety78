@@ -1,1 +1,1 @@
-#image("../zpok-db/diagrams/server-dfd.svg", width: 8cm)
+#image("../zpok-db/diagrams/server-dfd.png", width: 8cm)

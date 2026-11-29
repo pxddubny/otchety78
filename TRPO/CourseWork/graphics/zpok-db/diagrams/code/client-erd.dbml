@@ -1,0 +1,231 @@
+// ERD: локальная БД клиента ЗПОК (SQLite)
+// Вставьте на https://dbdiagram.io/d
+
+Table known_users {
+  user_id text [pk]
+  login text [not null]
+  display_name text [not null]
+  department text
+  job_title text
+  role_rank integer
+  state text [not null]
+  updated_at text [not null]
+  Note: 'Локальный кэш профилей всех встреченных пользователей, не список контактов'
+}
+
+Table known_user_keys {
+  user_id text [not null]
+  device_id text [not null]
+  ik_enc_pub blob [not null]
+  ik_sig_pub blob [not null]
+  fingerprint blob [not null]
+  state text [not null]
+  first_seen_at text [not null]
+  verified_at text
+  indexes {
+    (user_id, device_id) [pk]
+  }
+}
+
+Table key_change_alerts {
+  id integer [pk]
+  user_id text [not null]
+  old_fingerprint blob
+  new_fingerprint blob [not null]
+  detected_at text [not null]
+  acknowledged_at text
+}
+
+Table account {
+  id integer [pk]
+  user_id text [not null, unique]
+  device_id text [not null, unique]
+  server_url text [not null]
+  server_cert_fingerprint blob
+  last_event_id integer [not null]
+  created_at text [not null]
+}
+
+Table account_settings {
+  account_id integer [not null]
+  name text [not null]
+  setting_value text [not null]
+  indexes {
+    (account_id, name) [pk]
+  }
+}
+
+Table identity_keys {
+  account_id integer [not null]
+  kind text [not null]
+  public_key blob [not null]
+  private_key blob [not null]
+  created_at text [not null]
+  indexes {
+    (account_id, kind) [pk]
+  }
+}
+
+Table chats {
+  chat_id text [pk]
+  type text [not null]
+  title text
+  current_key_version integer
+  unread_count integer [not null]
+  archived integer [not null]
+  last_seq integer [not null]
+  last_message_at text
+  joined_at text [not null]
+}
+
+Table chat_keys {
+  chat_id text [not null]
+  version integer [not null]
+  chat_key blob [not null]
+  state text [not null]
+  received_at text [not null]
+  indexes {
+    (chat_id, version) [pk]
+  }
+}
+
+Table chat_members {
+  chat_id text [not null]
+  user_id text [not null]
+  is_owner integer [not null]
+  can_send integer [not null]
+  can_react integer [not null]
+  can_manage_rights integer [not null]
+  can_delete_others integer [not null]
+  joined_at text [not null]
+  indexes {
+    (chat_id, user_id) [pk]
+  }
+}
+
+Table messages {
+  local_id integer [pk]
+  message_id text [not null, unique]
+  chat_id text [not null]
+  seq integer
+  author_id text [not null]
+  key_version integer [not null]
+  body text
+  state text [not null]
+  is_forwarded integer [not null]
+  signature_valid integer
+  sent_at text [not null]
+  deleted_at text
+  self_deleted_at text
+  indexes {
+    (chat_id, seq) [unique]
+  }
+}
+
+Table attachments {
+  attachment_id text [pk]
+  message_id text [not null]
+  file_name text [not null]
+  content_type text [not null]
+  size_bytes integer [not null]
+  attachment_key blob [not null]
+  local_path text
+  download_state text [not null]
+  mac_valid integer
+  created_at text [not null]
+}
+
+Table message_receipts {
+  message_id text [not null]
+  user_id text [not null]
+  delivered_at text
+  read_at text
+  indexes {
+    (message_id, user_id) [pk]
+  }
+}
+
+Table message_reactions {
+  message_id text [not null]
+  user_id text [not null]
+  reaction text [not null]
+  indexes {
+    (message_id, user_id, reaction) [pk]
+  }
+}
+
+Table outbox {
+  id integer [pk]
+  kind text [not null]
+  message_id text
+  payload blob [not null]
+  attempts integer [not null]
+  next_attempt_at text
+  last_error text
+  created_at text [not null]
+}
+
+Table local_notifications {
+  id integer [pk]
+  event_type text [not null]
+  chat_id text
+  message_id text
+  title text [not null]
+  created_at text [not null]
+  shown_at text
+  read_at text
+}
+
+Table messages_fts {
+  rowid integer [pk]
+  body text
+  Note: 'Виртуальная таблица FTS5: полнотекстовый индекс по messages.body'
+}
+
+Ref: known_user_keys.user_id > known_users.user_id
+Ref: key_change_alerts.user_id > known_users.user_id
+Ref: account.user_id - known_users.user_id
+Ref: account_settings.account_id > account.id
+Ref: identity_keys.account_id > account.id
+Ref: chat_keys.chat_id > chats.chat_id
+Ref: chat_members.chat_id > chats.chat_id
+Ref: chat_members.user_id > known_users.user_id
+Ref: messages.chat_id > chats.chat_id
+Ref: messages.author_id > known_users.user_id
+Ref: messages.(chat_id, key_version) > chat_keys.(chat_id, version)
+Ref: attachments.message_id > messages.message_id
+Ref: message_receipts.message_id > messages.message_id
+Ref: message_receipts.user_id > known_users.user_id
+Ref: message_reactions.message_id > messages.message_id
+Ref: message_reactions.user_id > known_users.user_id
+Ref: outbox.message_id > messages.message_id
+Ref: local_notifications.chat_id > chats.chat_id
+Ref: local_notifications.message_id > messages.message_id
+Ref: messages_fts.rowid - messages.local_id
+
+TableGroup "Известные пользователи" {
+  known_users
+  known_user_keys
+  key_change_alerts
+}
+TableGroup "Учётная запись и ключи личности" {
+  account
+  account_settings
+  identity_keys
+}
+TableGroup "Чаты" {
+  chats
+  chat_members
+  chat_keys
+}
+TableGroup "Сообщения" {
+  messages
+  messages_fts
+  attachments
+  message_receipts
+  message_reactions
+}
+TableGroup "Очередь и уведомления" {
+  outbox
+  local_notifications
+}

@@ -1,8 +1,11 @@
+// Схема БД -- альбомный лист А4: диаграмма уже альбомная, поворот картинки ухудшил бы читаемость.
 #import "config.typ": framed-sheet
 
 #framed-sheet(
   "БГУИР.05061202.013.01",
   "Схема базы данных защищённой платформы оперативных коммуникаций",
   "Схема данных",
-  image("../zpok-db/diagrams/server-erd.svg", width: 100%),
+  image("./zpok-db/diagrams/server-erd.png", width: 85%),
+  flipped: true,
+  dy: -25mm,
 )
