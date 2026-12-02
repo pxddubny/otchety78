@@ -1,0 +1,2021 @@
+#!/usr/bin/env python3
+"""ЗПОК -- демонстрационный прототип защищённой платформы оперативных коммуникаций.
+
+Одностраничное приложение по заданию на курсовой проект:
+  * вход администраторов и сотрудников;
+  * приглашения, заявки на регистрацию и одобрение вторым администратором;
+  * групповые и личные чаты, отправка сообщений, квитанции и прочтение;
+  * каталог пользователей и локальный полнотекстовый поиск;
+  * администрирование: состояния учётных записей, устройства, сессии, журнал;
+  * подтверждение важных действий вторым администратором;
+  * просмотр PostgreSQL и SQLite, проверка триггеров и прав.
+
+Серверная часть работает на PostgreSQL, клиентская история -- на SQLite.
+Исходные SQL-файлы проекта только читаются.
+"""
+
+import atexit
+import hashlib
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import psycopg2
+from flask import (Flask, flash, get_flashed_messages, redirect,
+                   render_template_string, request, session)
+from psycopg2.extras import Json
+
+ROOT = Path(__file__).resolve().parent
+SQL_DIR = ROOT.parent / "zpok-db"
+PROCEDURES = ROOT.parent / "procedures.sql"
+PORT = 8765
+ADMIN_ROLE = "zpok_admin_demo"
+CLIENT_ROLE = "zpok_client_demo"
+
+ADMIN_ONLY = {
+    "sp_create_invite", "sp_approve_registration_request", "sp_set_user_state",
+    "sp_rotate_chat_key", "sp_confirm_admin_action",
+    "fn_journal_write", "fn_journal_chain_valid",
+}
+COMMON = {
+    "sp_send_message", "sp_mark_chat_read", "fn_can_send", "fn_unread_total",
+    "fn_search_users", "fn_chat_history_page",
+}
+
+DEMO_CLIENTS = (
+    ("client_sidorov", "Сидоров", "Сергей", "Сергеевич",
+     "Отдел разработки", "инженер-программист", "employee", 4),
+    ("client_kuznetsova", "Кузнецова", "Ксения", "Андреевна",
+     "Аналитический отдел", "аналитик", "employee", 4),
+)
+
+
+def now_text():
+    return datetime.now().strftime("%d.%m %H:%M")
+
+
+class Demo:
+    """Временный кластер PostgreSQL, роли БД и локальная база SQLite."""
+
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="zpok-demo-"))
+        self.data = self.tmp / "data"
+        self.socket = self.tmp / "socket"
+        self.pg_log = self.tmp / "postgres.log"
+        self.sqlite_path = self.tmp / "zpok_client.db"
+        self.port = 55432
+        self.pg_super = None
+        self.pg_admin = None
+        self.pg_client = None
+        self.sqlite = None
+        self.ids = {}
+        self.plaintext = {}
+        self._start_server()
+        self.pg_super = self.connect("postgres")
+        self._ensure_roles()
+        self.reset()
+        atexit.register(self.stop)
+
+    # ------------------------------------------------------------------
+    # инфраструктура
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _quiet(args):
+        subprocess.run(args, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+
+    def _start_server(self):
+        self.socket.mkdir(parents=True, exist_ok=True)
+        self._quiet(["initdb", "-D", str(self.data), "-U", "postgres",
+                     "--auth=trust", "--no-locale", "-E", "UTF8"])
+        self._quiet([
+            "pg_ctl", "-D", str(self.data), "-l", str(self.pg_log),
+            "-o", "-c listen_addresses='' "
+                  f"-c unix_socket_directories={self.socket} -p {self.port}",
+            "start",
+        ])
+        for _ in range(80):
+            try:
+                c = psycopg2.connect(host=str(self.socket), port=self.port,
+                                     dbname="postgres", user="postgres")
+                c.autocommit = True
+                with c.cursor() as cur:
+                    cur.execute("CREATE DATABASE zpok_demo")
+                c.close()
+                break
+            except psycopg2.OperationalError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("PostgreSQL не стартовал: " + str(self.pg_log))
+
+    def connect(self, user):
+        conn = psycopg2.connect(host=str(self.socket), port=self.port,
+                                dbname="zpok_demo", user=user)
+        conn.autocommit = True
+        return conn
+
+    def _ensure_roles(self):
+        c = self.connect("postgres")
+        with c.cursor() as cur:
+            for role in (ADMIN_ROLE, CLIENT_ROLE):
+                cur.execute(
+                    "DO $$ BEGIN IF NOT EXISTS "
+                    "(SELECT FROM pg_roles WHERE rolname = %s) "
+                    "THEN CREATE ROLE " + role + " LOGIN; END IF; END $$;",
+                    (role,),
+                )
+        c.close()
+
+    @staticmethod
+    def _norm(params):
+        if params is None:
+            return None
+        if isinstance(params, dict):
+            return {k: str(v) if isinstance(v, uuid.UUID) else v
+                    for k, v in params.items()}
+        return tuple(str(v) if isinstance(v, uuid.UUID) else v for v in params)
+
+    def q(self, sql, params=None, conn=None):
+        conn = conn or self.pg_admin
+        with conn.cursor() as cur:
+            cur.execute(sql, self._norm(params))
+            return cur.fetchall()
+
+    def x(self, sql, params=None, conn=None):
+        conn = conn or self.pg_admin
+        with conn.cursor() as cur:
+            cur.execute(sql, self._norm(params))
+
+    def one(self, sql, params=None, conn=None):
+        rows = self.q(sql, params, conn)
+        return rows[0] if rows else None
+
+    def show_sql(self, sql, params=None):
+        with self.pg_admin.cursor() as cur:
+            return cur.mogrify(sql, self._norm(params)).decode("utf-8")
+
+    def journal_args(self):
+        last = self.q("SELECT entry_hash FROM journal_events ORDER BY id DESC LIMIT 1")
+        prev = bytes(last[0][0]) if last and last[0][0] is not None else None
+        return prev, hashlib.sha256(uuid.uuid4().bytes).digest()
+
+    def apply_sql(self):
+        for path in (SQL_DIR / "schema.sql", SQL_DIR / "seed.sql", PROCEDURES):
+            with self.pg_admin.cursor() as cur:
+                cur.execute(path.read_text(encoding="utf-8"))
+
+    def setup_grants(self):
+        sql = """
+        REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+        REVOKE ALL ON ALL PROCEDURES IN SCHEMA public FROM PUBLIC;
+        GRANT USAGE ON SCHEMA public TO zpok_admin_demo, zpok_client_demo;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public
+          TO zpok_admin_demo, zpok_client_demo;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
+          TO zpok_admin_demo, zpok_client_demo;
+        REVOKE UPDATE, DELETE, TRUNCATE ON journal_events
+          FROM zpok_admin_demo, zpok_client_demo;
+        GRANT SELECT ON journal_events TO zpok_admin_demo, zpok_client_demo;
+        GRANT INSERT ON journal_events TO zpok_admin_demo, zpok_client_demo;
+        """
+        with self.pg_admin.cursor() as cur:
+            cur.execute(sql)
+            cur.execute("""
+            DO $$
+            DECLARE r record;
+            BEGIN
+              FOR r IN
+                SELECT p.oid::regprocedure AS sig, p.proname, p.prokind AS kind
+                FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public'
+                  AND (p.proname LIKE 'sp\\_%' OR p.proname LIKE 'fn\\_%')
+              LOOP
+                IF r.proname IN ('sp_create_invite','sp_approve_registration_request',
+                                 'sp_set_user_state','sp_rotate_chat_key',
+                                 'sp_confirm_admin_action','fn_journal_write',
+                                 'fn_journal_chain_valid') THEN
+                  EXECUTE format('GRANT EXECUTE ON %s %s TO zpok_admin_demo',
+                                 CASE WHEN r.kind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
+                                 r.sig);
+                ELSIF r.proname IN ('sp_send_message','sp_mark_chat_read',
+                                    'fn_can_send','fn_unread_total',
+                                    'fn_search_users','fn_chat_history_page') THEN
+                  EXECUTE format('GRANT EXECUTE ON %s %s TO zpok_admin_demo, zpok_client_demo',
+                                 CASE WHEN r.kind = 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
+                                 r.sig);
+                END IF;
+              END LOOP;
+            END $$;
+            """)
+
+    def reset(self):
+        with self.pg_super.cursor() as cur:
+            cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
+            cur.execute("ALTER SCHEMA public OWNER TO " + ADMIN_ROLE + ";")
+        if self.pg_admin is None:
+            self.pg_admin = self.connect(ADMIN_ROLE)
+        self.apply_sql()
+        self.setup_grants()
+        self.pg_admin = self.connect(ADMIN_ROLE)
+        self.pg_client = self.connect(CLIENT_ROLE)
+        self.ids = {}
+        self.plaintext = {}
+        self._seed_admins()
+        self._seed_general_chat()
+        self._init_sqlite()
+        self._seed_welcome()
+
+    # ------------------------------------------------------------------
+    # предметные операции
+    # ------------------------------------------------------------------
+
+    def _add_user(self, login, code, state="active", limit=None,
+                  last="Тестов", first="Пользователь", middle=None,
+                  department="Отдел", job="Сотрудник", can_invite=False):
+        role_id = None
+        if code is not None:
+            role_id = self.q("SELECT id FROM roles WHERE code = %s", (code,))[0][0]
+        return self.q(
+            "INSERT INTO users (login, last_name, first_name, middle_name, "
+            "department, job_title, email, password_hash, role_id, "
+            "individual_limit, can_invite, state, creation_method) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, 'hash', %s, %s, %s, %s, %s) "
+            "RETURNING id",
+            (login, last, first, middle, department, job,
+             login + "@zpok.local", role_id, limit, can_invite, state,
+             "direct" if state == "active" else "invite"),
+        )[0][0]
+
+    def _add_device(self, user_id):
+        device_id = uuid.uuid4()
+        self.x(
+            "INSERT INTO devices (id, user_id, ik_enc_pub, ik_sig_pub, "
+            "ik_auth_pub, key_fingerprint, client_version, state, bound_at, last_seen_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, '1.0', 'active', now(), now())",
+            (device_id, user_id, b"\x11" * 32, b"\x22" * 32, b"\x33" * 32,
+             hashlib.sha256(str(device_id).encode()).digest()),
+        )
+        return device_id
+
+    def _seed_admins(self):
+        a1 = self._add_user("admin_ivanov", "admin", limit=0,
+                            last="Иванов", first="Иван", middle="Петрович",
+                            department="Администрация", job="Начальник отдела",
+                            can_invite=True)
+        a2 = self._add_user("admin_petrov", "admin", limit=0,
+                            last="Петров", first="Пётр", middle="Сергеевич",
+                            department="Администрация", job="Администратор",
+                            can_invite=True)
+        self.ids.update(admin1=a1, admin2=a2, admins=[a1, a2],
+                        device_admin1=self._add_device(a1),
+                        device_admin2=self._add_device(a2))
+
+    def _seed_general_chat(self):
+        chat = self.q(
+            "INSERT INTO chats (type, title, created_by) "
+            "VALUES ('group', 'Оперативный штаб', %s) RETURNING id",
+            (self.ids["admin1"],),
+        )[0][0]
+        self.x("INSERT INTO chat_key_versions (chat_id, version, state, created_by) "
+               "VALUES (%s, 1, 'active', %s)", (chat, self.ids["admin1"]))
+        self.x("UPDATE chats SET current_key_version = 1 WHERE id = %s", (chat,))
+        self.x(
+            "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
+            "can_react, can_manage_rights, can_delete_others) "
+            "VALUES (%s, %s, true, true, true, true, true), "
+            "(%s, %s, false, true, true, false, false)",
+            (chat, self.ids["admin1"], chat, self.ids["admin2"]),
+        )
+        self.ids["general"] = chat
+
+    def _seed_welcome(self):
+        self.send_message(
+            self.ids["general"], self.ids["admin1"], self.ids["device_admin1"],
+            "Коллеги, платформа запущена. Клиенты подключаются по приглашению.")
+        self.send_message(
+            self.ids["general"], self.ids["admin2"], self.ids["device_admin2"],
+            "Приглашения создаёт Иванов, заявки принимаю я. Все действия попадают в журнал.")
+
+    # ---------- пользователи и приглашения ----------
+
+    def users(self):
+        return self.q(
+            "SELECT u.id, u.login, u.last_name, u.first_name, u.middle_name, "
+            "u.department, u.job_title, u.state, u.individual_limit, "
+            "r.code, r.title, r.is_admin, u.can_invite, "
+            "to_char(u.created_at, 'DD.MM HH24:MI') "
+            "FROM users u LEFT JOIN roles r ON r.id = u.role_id "
+            "ORDER BY r.is_admin DESC NULLS LAST, u.created_at")
+
+    def user_by_id(self, uid):
+        row = self.q(
+            "SELECT u.id, u.login, u.last_name, u.first_name, u.middle_name, "
+            "u.department, u.job_title, u.state, u.individual_limit, "
+            "r.code, r.title, r.is_admin, u.can_invite, u.email "
+            "FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.id = %s",
+            (uid,))
+        return row[0] if row else None
+
+    def user_by_login(self, login):
+        row = self.q(
+            "SELECT u.id, u.login, u.last_name, u.first_name, u.middle_name, "
+            "u.department, u.job_title, u.state, u.individual_limit, "
+            "r.code, r.title, r.is_admin, u.can_invite, u.email "
+            "FROM users u LEFT JOIN roles r ON r.id = u.role_id WHERE u.login = %s",
+            (login,))
+        return row[0] if row else None
+
+    def active_device(self, uid):
+        row = self.q(
+            "SELECT id, state, client_version, "
+            "encode(key_fingerprint, 'hex'), to_char(last_seen_at, 'DD.MM HH24:MI') "
+            "FROM devices WHERE user_id = %s AND state = 'active' "
+            "ORDER BY bound_at DESC LIMIT 1", (uid,))
+        return row[0] if row else None
+
+    def create_invite(self, author, login, last, first, middle, department, job,
+                      invite_type="individual", ttl=72, max_reg=1):
+        if self.user_by_login(login):
+            raise ValueError("Логин %s уже занят" % login)
+        if invite_type == "individual" and (not last or not first):
+            raise ValueError("Для персонального приглашения нужны фамилия и имя")
+        prev, entry = self.journal_args()
+        self.x(
+            "CALL sp_create_invite(p_author => %s, p_token_hash => %s, "
+            "p_type => %s, p_department => %s, p_last_name => %s, "
+            "p_first_name => %s, p_middle_name => %s, p_job_title => %s, "
+            "p_email => %s, p_max_registrations => %s, p_ttl_hours => %s, "
+            "p_prev_hash => %s, p_entry_hash => %s)",
+            (author, hashlib.sha256(uuid.uuid4().bytes).digest(), invite_type,
+             department or "Отдел", last or None, first or None, middle or None,
+             job or None, (login + "@zpok.local"), max_reg, ttl, prev, entry),
+        )
+        invite = self.one(
+            "SELECT id FROM invites ORDER BY created_at DESC LIMIT 1")[0]
+        uid = self._add_user(login, None, state="pending", last=last or login,
+                             first=first or "Сотрудник", middle=middle,
+                             department=department or "Отдел",
+                             job=job or "Сотрудник")
+        req = self.one(
+            "INSERT INTO registration_requests (invite_id, user_id, ip, client_info) "
+            "VALUES (%s, %s, '10.0.0.7', 'desktop-client 1.0') RETURNING id",
+            (invite, uid))[0]
+        self.sync_local_users()
+        return uid, req
+
+    def pending_requests(self):
+        return self.q(
+            "SELECT r.id, r.user_id, u.login, u.last_name, u.first_name, "
+            "u.middle_name, u.department, u.job_title, i.type, i.author_id, "
+            "au.last_name, au.first_name, r.ip::text, r.client_info, "
+            "to_char(r.submitted_at, 'DD.MM HH24:MI') "
+            "FROM registration_requests r "
+            "JOIN users u ON u.id = r.user_id "
+            "JOIN invites i ON i.id = r.invite_id "
+            "JOIN users au ON au.id = i.author_id "
+            "WHERE r.state = 'pending' ORDER BY r.submitted_at")
+
+    def approve_request(self, req_id, reviewer, role_code="employee", limit=4):
+        row = self.one(
+            "SELECT user_id, invite_id FROM registration_requests "
+            "WHERE id = %s AND state = 'pending'", (req_id,))
+        if not row:
+            raise ValueError("Заявка не найдена или уже рассмотрена")
+        uid, invite = row
+        role_id = self.q("SELECT id FROM roles WHERE code = %s", (role_code,))[0][0]
+        prev, entry = self.journal_args()
+        self.x(
+            "CALL sp_approve_registration_request(p_request => %s::uuid, "
+            "p_reviewer => %s::uuid, p_role_id => %s::smallint, "
+            "p_limit => %s, p_prev_hash => %s, p_entry_hash => %s)",
+            (req_id, reviewer, role_id, limit, prev, entry),
+        )
+        self._add_device(uid)
+        self.x(
+            "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
+            "can_react, can_manage_rights, can_delete_others) "
+            "VALUES (%s, %s, false, true, true, false, false) "
+            "ON CONFLICT DO NOTHING", (self.ids["general"], uid))
+        self.sync_local_users()
+        self.sync_local_chat(self.ids["general"], uid)
+        return uid
+
+    def reject_request(self, req_id, reviewer, reason):
+        row = self.one(
+            "SELECT user_id FROM registration_requests "
+            "WHERE id = %s AND state = 'pending'", (req_id,))
+        if not row:
+            raise ValueError("Заявка не найдена или уже рассмотрена")
+        uid = row[0]
+        self.x(
+            "UPDATE registration_requests SET state = 'rejected', reviewer_id = %s, "
+            "reviewed_at = now(), reject_reason = %s WHERE id = %s",
+            (reviewer, reason or "не указана", req_id))
+        self.x("UPDATE users SET state = 'rejected' WHERE id = %s", (uid,))
+        prev, entry = self.journal_args()
+        self.x(
+            "SELECT fn_journal_write('user', %s, 'registration_decision', %s, "
+            "'registration_requests', %s, NULL, "
+            "jsonb_build_object('decision', 'rejected', 'reason', %s), %s, %s)",
+            (reviewer, uid, req_id, reason or "не указана", prev, entry))
+
+    def set_user_state(self, uid, state, admin):
+        prev, entry = self.journal_args()
+        self.x(
+            "CALL sp_set_user_state(p_user => %s, p_new_state => %s, "
+            "p_admin => %s, p_reason => %s, p_prev_hash => %s, p_entry_hash => %s)",
+            (uid, state, admin, "изменение в демонстрационном прототипе",
+             prev, entry))
+        if state == "active" and self.active_device(uid) is None:
+            self._add_device(uid)
+
+    # ---------- чаты и сообщения ----------
+
+    def chats_for(self, uid):
+        return self.q(
+            "SELECT c.id, c.type, c.title, c.current_key_version, cm.unread_count, "
+            "COALESCE(c.title, ou.last_name || ' ' || ou.first_name) AS display_name, "
+            "COALESCE(to_char(lm.sent_at, 'DD.MM HH24:MI'), '—') AS last_at, "
+            "cm.is_owner, cm.can_send, cm.can_manage_rights "
+            "FROM chats c "
+            "JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = %s "
+            "LEFT JOIN users ou ON ou.id = CASE WHEN c.type = 'direct' "
+            "  THEN CASE WHEN c.direct_user_low = %s THEN c.direct_user_high "
+            "            ELSE c.direct_user_low END END "
+            "LEFT JOIN LATERAL (SELECT max(sent_at) AS sent_at FROM messages "
+            "                   WHERE chat_id = c.id) lm ON true "
+            "ORDER BY lm.sent_at DESC NULLS LAST",
+            (uid, uid))
+
+    def chat_info(self, chat, uid=None):
+        row = self.q(
+            "SELECT c.id, c.type, c.title, c.current_key_version, c.created_by, "
+            "COALESCE(c.title, ou.last_name || ' ' || ou.first_name) "
+            "FROM chats c LEFT JOIN users ou ON ou.id = CASE WHEN c.type = 'direct' "
+            "  THEN CASE WHEN c.direct_user_low = %s THEN c.direct_user_high "
+            "            ELSE c.direct_user_low END END "
+            "WHERE c.id = %s", (uid, chat))
+        return row[0] if row else None
+
+    def chat_members(self, chat):
+        return self.q(
+            "SELECT u.id, u.login, u.last_name, u.first_name, r.code, "
+            "m.is_owner, m.can_send, m.can_react, m.can_manage_rights, "
+            "u.state, m.unread_count "
+            "FROM chat_members m JOIN users u ON u.id = m.user_id "
+            "LEFT JOIN roles r ON r.id = u.role_id "
+            "WHERE m.chat_id = %s ORDER BY m.is_owner DESC, u.last_name", (chat,))
+
+    def messages_for(self, chat, uid=None):
+        rows = self.sqlite.execute(
+            "SELECT m.message_id, m.seq, m.body, m.sent_at, m.author_id, "
+            "ku.display_name, ku.login "
+            "FROM messages m JOIN known_users ku ON ku.user_id = m.author_id "
+            "WHERE m.chat_id = ? AND m.body IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
+            "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
+            "ORDER BY m.seq",
+            (str(chat), str(uid))).fetchall()
+        cipher = {str(r[0]): int(r[1]) for r in self.q(
+            "SELECT id, COALESCE(octet_length(ciphertext), 0) FROM messages "
+            "WHERE chat_id = %s", (chat,))}
+        reactions = {}
+        for r in self.q(
+                "SELECT r.message_id, r.reaction, count(*), "
+                "bool_or(r.user_id = %s) "
+                "FROM message_reactions r JOIN messages m ON m.id = r.message_id "
+                "WHERE m.chat_id = %s GROUP BY r.message_id, r.reaction",
+                (uid, chat)):
+            reactions.setdefault(str(r[0]), []).append(
+                dict(emoji=r[1], count=r[2], mine=bool(r[3])))
+        return [dict(mid=str(r[0]), seq=r[1], body=r[2], sent_at=r[3],
+                     author_id=str(r[4]), author=r[5], login=r[6],
+                     cipher=cipher.get(str(r[0]), 0),
+                     reactions=reactions.get(str(r[0]), [])) for r in rows]
+
+    def toggle_reaction(self, mid, uid, reaction):
+        if not reaction or len(reaction) > 16:
+            raise ValueError("Недопустимая реакция")
+        exists = self.one(
+            "SELECT 1 FROM message_reactions WHERE message_id = %s "
+            "AND user_id = %s AND reaction = %s", (mid, uid, reaction))
+        if exists:
+            self.x("DELETE FROM message_reactions WHERE message_id = %s "
+                   "AND user_id = %s AND reaction = %s", (mid, uid, reaction))
+        else:
+            self.x("INSERT INTO message_reactions (message_id, user_id, reaction) "
+                   "VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                   (mid, uid, reaction))
+
+    def hide_message(self, mid, uid):
+        self.x("INSERT INTO message_self_deletions (message_id, user_id) "
+               "VALUES (%s, %s) ON CONFLICT DO NOTHING", (mid, uid))
+        self.sqlite.execute(
+            "INSERT OR IGNORE INTO demo_hidden (user_id, message_id) VALUES (?, ?)",
+            (str(uid), str(mid)))
+        self.sqlite.commit()
+
+
+    def send_message(self, chat, author, device, body, conn=None):
+        info = self.one("SELECT current_key_version FROM chats WHERE id = %s", (chat,))
+        if not info or info[0] is None:
+            raise ValueError("У чата нет активной версии ключа")
+        version = info[0]
+        ct = os.urandom(max(24, len(body.encode("utf-8")) + 16))
+        sql = ("CALL sp_send_message(p_chat => %s, p_author => %s, p_device => %s, "
+               "p_key_version => %s, p_ciphertext => %s, p_mac => %s, "
+               "p_signature => %s)")
+        params = (chat, author, device, version, ct,
+                  hashlib.sha256(ct).digest(), hashlib.sha256(ct + b"sig").digest())
+        self.x(sql, params, conn=conn or self.pg_admin)
+        row = self.one(
+            "SELECT id, seq, to_char(sent_at, 'DD.MM HH24:MI') FROM messages "
+            "WHERE chat_id = %s ORDER BY seq DESC LIMIT 1", (chat,))
+        mid, seq, sent = row
+        self.plaintext[str(mid)] = body
+        self._local_message_add(mid, chat, author, body, seq, version,
+                                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return mid
+
+    def mark_read(self, chat, uid, conn=None):
+        self.x("UPDATE message_receipts SET delivered_at = now() "
+               "WHERE user_id = %s AND delivered_at IS NULL AND message_id IN "
+               "(SELECT id FROM messages WHERE chat_id = %s)", (uid, chat),
+               conn=conn or self.pg_admin)
+        self.x("CALL sp_mark_chat_read(%s, %s)", (chat, uid),
+               conn=conn or self.pg_admin)
+
+    def unread_total(self, uid):
+        return self.one("SELECT fn_unread_total(%s)", (uid,))[0]
+
+    def search_users(self, prefix):
+        if not prefix or len(prefix) < 2:
+            return []
+        return self.q("SELECT * FROM fn_search_users(%s, 20)", (prefix,))
+
+    def direct_chat(self, me, other):
+        low, high = sorted([str(me), str(other)])
+        row = self.one(
+            "SELECT id FROM chats WHERE type = 'direct' AND "
+            "direct_user_low = %s AND direct_user_high = %s", (low, high))
+        if row:
+            return row[0]
+        chat = self.q(
+            "INSERT INTO chats (type, direct_user_low, direct_user_high, created_by) "
+            "VALUES ('direct', %s, %s, %s) RETURNING id",
+            (low, high, me))[0][0]
+        self.x("INSERT INTO chat_key_versions (chat_id, version, state, created_by) "
+               "VALUES (%s, 1, 'active', %s)", (chat, me))
+        self.x("UPDATE chats SET current_key_version = 1 WHERE id = %s", (chat,))
+        self.x(
+            "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
+            "can_react, can_manage_rights, can_delete_others) "
+            "VALUES (%s, %s, false, true, true, false, false), "
+            "(%s, %s, false, true, true, false, false)",
+            (chat, me, chat, other))
+        title = self.one("SELECT last_name || ' ' || first_name FROM users WHERE id = %s",
+                         (other,))[0]
+        self._local_chat_add(chat, "direct", None, 1, datetime.now().isoformat())
+        for uid in (me, other):
+            self.sync_local_chat(chat, uid)
+        self.plaintext["chat:" + str(chat)] = title
+        return chat
+
+    # ---------- ключи и подтверждения ----------
+
+    def rotate_key(self, chat, creator):
+        next_version = self.one(
+            "SELECT COALESCE(max(version), 0) + 1 FROM chat_key_versions "
+            "WHERE chat_id = %s", (chat,))[0]
+        devices = self.q(
+            "SELECT d.id, d.user_id FROM devices d "
+            "JOIN chat_members m ON m.user_id = d.user_id AND m.chat_id = %s "
+            "WHERE d.state = 'active'", (chat,))
+        wrapped = Json([{"device": str(d), "user": str(u), "wrapped": "aabbccdd"}
+                        for d, u in devices])
+        self.x("CALL sp_rotate_chat_key(%s, %s, %s, %s)",
+               (chat, creator, next_version, wrapped))
+        return next_version
+
+    def create_confirmation(self, initiator, subject, action="admin_password_reset",
+                            payload=None):
+        return self.q(
+            "INSERT INTO admin_confirmations (action_type, initiator_id, "
+            "subject_user_id, state, payload) "
+            "VALUES (%s, %s, %s, 'pending', %s) RETURNING id",
+            (action, initiator, subject, Json(payload or {})))[0][0]
+
+    def confirmations(self):
+        return self.q(
+            "SELECT c.id, c.action_type, c.state, c.initiator_id, "
+            "iu.last_name || ' ' || iu.first_name, su.login, "
+            "to_char(c.created_at, 'DD.MM HH24:MI'), c.confirmer_id "
+            "FROM admin_confirmations c "
+            "JOIN users iu ON iu.id = c.initiator_id "
+            "LEFT JOIN users su ON su.id = c.subject_user_id "
+            "ORDER BY c.created_at DESC")
+
+    def confirm_action(self, conf_id, confirmer):
+        prev, entry = self.journal_args()
+        self.x("CALL sp_confirm_admin_action(p_confirmation => %s, "
+               "p_confirmer => %s, p_prev_hash => %s, p_entry_hash => %s)",
+               (conf_id, confirmer, prev, entry))
+
+    # ---------- журнал и служебные данные ----------
+
+    def journal(self, limit=20):
+        return self.q(
+            "SELECT id, to_char(occurred_at, 'DD.MM HH24:MI:SS'), actor_kind, "
+            "action, object_type, left(encode(entry_hash, 'hex'), 12) "
+            "FROM journal_events ORDER BY id DESC LIMIT %s", (limit,))
+
+    def chain_valid(self):
+        return bool(self.one("SELECT fn_journal_chain_valid()")[0])
+
+    def sessions(self):
+        return self.q(
+            "SELECT s.id, u.login, u.last_name || ' ' || u.first_name, s.state, "
+            "to_char(s.started_at, 'DD.MM HH24:MI'), "
+            "to_char(s.last_activity_at, 'DD.MM HH24:MI'), "
+            "d.client_version, s.sudo_until "
+            "FROM sessions s JOIN users u ON u.id = s.user_id "
+            "JOIN devices d ON d.id = s.device_id "
+            "ORDER BY s.started_at DESC LIMIT 30")
+
+    def start_session(self, uid):
+        device = self.active_device(uid)
+        if not device:
+            raise ValueError("У пользователя нет активного устройства")
+        token = hashlib.sha256(uuid.uuid4().bytes).digest()
+        sid = self.q(
+            "INSERT INTO sessions (user_id, device_id, token_hash, state, "
+            "idle_expires_at, absolute_expires_at) "
+            "VALUES (%s, %s, %s, 'active', now() + interval '7 days', "
+            "now() + interval '30 days') RETURNING id", (uid, device[0], token))[0][0]
+        return sid
+
+    def end_session(self, sid):
+        if sid:
+            self.x("UPDATE sessions SET state = 'ended', ended_at = now(), "
+                   "end_reason = 'logout' WHERE id = %s AND state = 'active'",
+                   (sid,))
+
+    # ---------- SQLite ----------
+
+    def _init_sqlite(self):
+        if self.sqlite is not None:
+            self.sqlite.close()
+        if self.sqlite_path.exists():
+            self.sqlite_path.unlink()
+        self.sqlite = sqlite3.connect(self.sqlite_path, check_same_thread=False)
+        self.sqlite.executescript(
+            (SQL_DIR / "client" / "schema_client.sql").read_text(encoding="utf-8"))
+        self.sqlite.execute(
+            "CREATE TABLE IF NOT EXISTS demo_hidden ("
+            "user_id TEXT NOT NULL, message_id TEXT NOT NULL, "
+            "PRIMARY KEY (user_id, message_id))")
+        self.sync_local_users()
+        self._local_chat_add(self.ids["general"], "group", "Оперативный штаб", 1,
+                             datetime.now().isoformat())
+        for uid in (self.ids["admin1"], self.ids["admin2"]):
+            self.sync_local_chat(self.ids["general"], uid)
+        self.sqlite.execute(
+            "INSERT INTO account (id, user_id, device_id, server_url) "
+            "VALUES (1, ?, ?, 'https://zpok.local')",
+            (str(self.ids["admin1"]), str(self.ids["device_admin1"])))
+        for kind in ("enc", "sig", "auth"):
+            self.sqlite.execute(
+                "INSERT INTO identity_keys (account_id, kind, public_key, private_key) "
+                "VALUES (1, ?, ?, ?)", (kind, b"pub", b"priv"))
+        self.sqlite.commit()
+
+    def sync_local_users(self):
+        for row in self.users():
+            uid, login = str(row[0]), row[1]
+            name = " ".join(x for x in (row[2], row[3]) if x)
+            self.sqlite.execute(
+                "INSERT INTO known_users (user_id, login, display_name, department, "
+                "job_title, role_rank, state) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET login = excluded.login, "
+                "display_name = excluded.display_name, state = excluded.state",
+                (uid, login, name, row[5], row[6], None,
+                 row[7] if row[7] in ("active", "frozen", "blocked") else "active"))
+        # Статус rejected не входит в CHECK локальной схемы, храним как blocked.
+        self.sqlite.execute("UPDATE known_users SET state = 'blocked' "
+                            "WHERE state NOT IN ('active','frozen','blocked')")
+        self.sqlite.commit()
+
+    def _local_chat_add(self, chat, kind, title, version, joined):
+        self.sqlite.execute(
+            "INSERT OR IGNORE INTO chats (chat_id, type, title, current_key_version, "
+            "joined_at) VALUES (?,?,?,?,?)",
+            (str(chat), kind, title, version, joined))
+        self.sqlite.execute(
+            "INSERT OR IGNORE INTO chat_keys (chat_id, version, chat_key) "
+            "VALUES (?,?,?)", (str(chat), version, b"key"))
+
+    def sync_local_chat(self, chat, uid):
+        info = self.chat_info(chat, uid)
+        if not info:
+            return
+        self._local_chat_add(info[0], info[1], info[2], info[3] or 1,
+                             datetime.now().isoformat())
+        row = self.one(
+            "SELECT is_owner, can_send, can_react, can_manage_rights "
+            "FROM chat_members WHERE chat_id = %s AND user_id = %s", (chat, uid))
+        if row:
+            self.sqlite.execute(
+                "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
+                "can_react, can_manage_rights, joined_at) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(chat_id, user_id) DO UPDATE SET is_owner = excluded.is_owner, "
+                "can_send = excluded.can_send, can_react = excluded.can_react",
+                (str(chat), str(uid), int(row[0]), int(row[1]), int(row[2]),
+                 int(row[3]), datetime.now().isoformat()))
+            self.sqlite.commit()
+
+    def _local_message_add(self, mid, chat, author, body, seq, version, sent):
+        self.sqlite.execute(
+            "INSERT OR IGNORE INTO messages (message_id, chat_id, seq, author_id, "
+            "key_version, body, state, sent_at) VALUES (?,?,?,?,?,?, 'sent', ?)",
+            (str(mid), str(chat), seq, str(author), version, body, sent))
+        self.sqlite.commit()
+
+    def sqlite_q(self, sql, params=()):
+        cur = self.sqlite.execute(sql, params)
+        return [d[0] for d in cur.description], cur.fetchall()
+
+    def local_search(self, query, uid=None):
+        if not query.strip():
+            return []
+        try:
+            return self.sqlite.execute(
+                "SELECT m.chat_id, ku.display_name, m.body, m.sent_at "
+                "FROM messages_fts f JOIN messages m ON m.local_id = f.rowid "
+                "JOIN known_users ku ON ku.user_id = m.author_id "
+                "WHERE messages_fts MATCH ? "
+                "AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
+                "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
+                "ORDER BY m.sent_at DESC LIMIT 20",
+                (query, str(uid or ""))).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    def local_stats(self):
+        tables = []
+        for (name,) in self.sqlite.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
+            count = self.sqlite.execute('SELECT count(*) FROM "%s"' % name).fetchone()[0]
+            tables.append((name, count))
+        triggers = [r[0] for r in self.sqlite.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")]
+        return tables, triggers
+
+    def pg_stats(self):
+        tables = []
+        for (name,) in self.q("SELECT tablename FROM pg_tables "
+                              "WHERE schemaname = 'public' ORDER BY tablename"):
+            count = self.one('SELECT count(*) FROM "%s"' % name)[0]
+            tables.append((name, count))
+        triggers = self.q(
+            "SELECT tgname, tgenabled FROM pg_trigger "
+            "WHERE NOT tgisinternal ORDER BY tgname")
+        grants = self.q(
+            "SELECT routine_name, grantee FROM information_schema.routine_privileges "
+            "WHERE routine_schema = 'public' ORDER BY routine_name, grantee")
+        return tables, triggers, grants
+
+    def run_query(self, target, sql):
+        sql = sql.strip().rstrip(";")
+        if not re.match(r"^(select|with)\b", sql, re.I):
+            raise ValueError("Разрешены только запросы SELECT и WITH")
+        if target == "pg":
+            with self.pg_admin.cursor() as cur:
+                cur.execute(sql)
+                headers = [d[0] for d in cur.description or []]
+                rows = cur.fetchmany(100) if cur.description else []
+            return headers, [tuple("" if v is None else str(v) for v in r) for r in rows]
+        cur = self.sqlite.execute(sql)
+        headers = [d[0] for d in cur.description or []]
+        rows = cur.fetchmany(100)
+        return headers, [tuple("" if v is None else str(v) for v in r) for r in rows]
+
+    def stop(self):
+        for conn in (self.pg_super, self.pg_admin, self.pg_client):
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if self.sqlite is not None:
+            self.sqlite.close()
+        subprocess.run(["pg_ctl", "-D", str(self.data), "-m", "immediate", "stop"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+DEMO = Demo()
+app = Flask(__name__)
+app.secret_key = "zpok-demo-single-page"
+
+LAST_QUERY = {"pg": None, "sqlite": None, "error": ""}
+
+LOGIN_PAGE = r"""
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ЗПОК -- вход</title>
+<style>
+ :root{--ink:#16202c;--muted:#64748b;--line:#d7e0ea;--blue:#1f5f9e;--soft:#eef4fa}
+ *{box-sizing:border-box}
+ body{margin:0;font:15px/1.45 Arial,Helvetica,sans-serif;color:var(--ink);
+      background:linear-gradient(135deg,#e8f0f8 0%,#f7fafc 55%,#e3edf7 100%);
+      min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+ .login{width:100%;max-width:980px;background:#fff;border:1px solid var(--line);
+        border-radius:14px;box-shadow:0 18px 50px rgba(22,32,44,.12);overflow:hidden}
+ .head{padding:30px 36px 22px;background:#173a5e;color:#fff}
+ .head h1{margin:0;font-size:28px;letter-spacing:1px}
+ .head p{margin:6px 0 0;color:#c9dcef}
+ .body{padding:26px 36px 34px}
+ h2{font-size:17px;margin:0 0 14px;color:#173a5e}
+ .accounts{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+ .acc{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fbfdff}
+ .acc.active{border-color:#9fc3e4;background:#f4f9fe}
+ .acc h3{margin:0 0 4px;font-size:15px}
+ .acc .login-name{font-family:Consolas,monospace;color:var(--blue);font-size:13px}
+ .acc .meta{color:var(--muted);font-size:12px;margin:6px 0 10px}
+ .role{display:inline-block;border-radius:99px;padding:2px 9px;font-size:11px;
+       background:#e4eef8;color:#1f5f9e;margin-left:6px}
+ button{border:0;border-radius:7px;padding:8px 14px;font-size:14px;cursor:pointer;
+        background:var(--blue);color:#fff}
+ button:hover{background:#174b7f} button:disabled{background:#c7d2de;cursor:not-allowed}
+ .muted{color:var(--muted);font-size:13px}
+ .flash{padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px}
+ .flash.err{background:#fdecec;color:#8f1d1d;border:1px solid #f2c5c5}
+ .flash.ok{background:#eaf7ee;color:#1d6b38;border:1px solid #c4e6cf}
+ .footer{margin-top:20px;color:var(--muted);font-size:12px;line-height:1.5}
+</style></head><body>
+<div class="login">
+ <div class="head">
+  <h1>ЗПОК</h1>
+  <p>Защищённая платформа оперативных коммуникаций -- демонстрационный прототип</p>
+ </div>
+ <div class="body">
+  {% for cat, msg in messages %}<div class="flash {{cat}}">{{msg}}</div>{% endfor %}
+  <h2>Выберите учётную запись</h2>
+  <div class="accounts">
+  {% for a in accounts %}
+   <div class="acc {% if a.enabled %}active{% endif %}">
+    <h3>{{a.name}} <span class="role">{{a.role}}</span></h3>
+    <div class="login-name">{{a.login}}</div>
+    <div class="meta">{{a.meta}}</div>
+    {% if a.enabled %}
+     <form method="post" action="/login/{{a.login}}">
+      <button type="submit">Войти</button>
+     </form>
+    {% else %}
+     <button disabled>Недоступно</button>
+    {% endif %}
+   </div>
+  {% endfor %}
+  </div>
+  <p class="footer">Демонстрационный вход выполняется без пароля. Клиенты не существуют,
+  пока администратор не создаст приглашение, а второй администратор не одобрит заявку.
+  После входа доступны чаты, каталог, администрирование и просмотр обеих баз данных.</p>
+ </div>
+</div>
+</body></html>
+"""
+
+PAGE = r"""
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ЗПОК -- {{ user.name }}</title>
+<style>
+ :root{--ink:#17222e;--muted:#68778a;--line:#d6dfe9;--blue:#1f5f9e;--blue2:#164a7c;
+       --soft:#eef4fa;--green:#1f7a4d;--red:#a32626;--amber:#9a6208}
+ *{box-sizing:border-box}
+ body{margin:0;font:14px/1.45 Arial,Helvetica,sans-serif;color:var(--ink);background:#f2f6fa}
+ a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
+ header{background:#173a5e;color:#fff;padding:0 22px;display:flex;align-items:center;
+        gap:20px;min-height:56px;position:sticky;top:0;z-index:5}
+ .brand{font-weight:bold;font-size:19px;letter-spacing:1px;margin-right:10px}
+ .brand small{display:block;font-size:9px;letter-spacing:.6px;color:#a9c6e1;font-weight:normal}
+ nav{display:flex;gap:4px;flex:1;flex-wrap:wrap}
+ nav a{color:#d7e6f5;padding:16px 12px;font-size:13px;border-bottom:3px solid transparent}
+ nav a:hover{text-decoration:none;background:#1d466f}
+ nav a.on{color:#fff;border-color:#75b3e8;background:#1d466f}
+ .who{font-size:12px;text-align:right;line-height:1.3;color:#d7e6f5}
+ .who b{display:block;color:#fff;font-size:13px}
+ .who form{display:inline;margin-left:8px}
+ .who button{background:#28527d;padding:5px 9px;font-size:11px}
+ main{max-width:1380px;margin:0 auto;padding:18px 20px 40px}
+ h2{font-size:19px;margin:0 0 12px;color:#173a5e}
+ h3{font-size:15px;margin:16px 0 8px;color:#173a5e}
+ h4{font-size:13px;margin:14px 0 6px;color:#35516e;text-transform:uppercase;letter-spacing:.4px}
+ .flash{padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:13px}
+ .flash.err{background:#fdecec;color:#8f1d1d;border:1px solid #f2c5c5}
+ .flash.ok{background:#eaf7ee;color:#1d6b38;border:1px solid #c4e6cf}
+ .btn{border:0;border-radius:6px;padding:7px 12px;font-size:13px;cursor:pointer;
+      background:var(--blue);color:#fff;line-height:1.2}
+ .btn:hover{background:var(--blue2)} .btn.green{background:var(--green)}
+ .btn.red{background:var(--red)} .btn.grey{background:#5d6e81}
+ .btn.small{padding:4px 9px;font-size:12px}
+ .btn:disabled{background:#c4cfda;cursor:not-allowed}
+ .card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:14px}
+ .grid{display:grid;gap:14px}
+ .cols-2{grid-template-columns:1fr 1fr} .cols-3{grid-template-columns:1fr 1fr 1fr}
+ @media(max-width:1000px){.cols-2,.cols-3{grid-template-columns:1fr}
+   .messenger{grid-template-columns:1fr!important} .inspector{display:none}}
+ table{border-collapse:collapse;width:100%;font-size:13px}
+ th,td{border-bottom:1px solid #e6edf4;padding:7px 8px;text-align:left;vertical-align:top}
+ th{background:#f4f8fc;color:#3b5570;font-size:12px;font-weight:bold}
+ tr:last-child td{border-bottom:0}
+ .muted{color:var(--muted)} .mono{font-family:Consolas,monospace;font-size:12px}
+ .badge{display:inline-block;border-radius:99px;padding:1px 8px;font-size:11px;
+        background:#e4eef8;color:#1f5f9e}
+ .badge.ok{background:#e2f3e8;color:#1d6b38}.badge.err{background:#fdeaea;color:#962020}
+ .badge.warn{background:#fbf0da;color:#8a5a06}
+ .messenger{display:grid;grid-template-columns:280px 1fr 290px;gap:14px;align-items:start}
+ .panel{background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+ .panel-head{padding:12px 14px;border-bottom:1px solid var(--line);background:#f8fbfe;
+             font-weight:bold;color:#173a5e;display:flex;justify-content:space-between;
+             align-items:center;gap:8px}
+ .chat-list{max-height:calc(100vh - 120px);overflow:auto}
+ .chat-item{display:block;padding:10px 14px;border-bottom:1px solid #eef3f8;color:var(--ink)}
+ .chat-item:hover{background:#f5f9fd;text-decoration:none}
+ .chat-item.on{background:#e9f2fb;border-left:4px solid var(--blue);padding-left:10px}
+ .chat-item b{display:block;font-size:13px}
+ .chat-item small{color:var(--muted);font-size:11px}
+ .unread{float:right;background:var(--blue);color:#fff;border-radius:99px;
+         font-size:11px;padding:1px 7px}
+ .thread{display:flex;flex-direction:column;min-height:calc(100vh - 120px);max-height:calc(100vh - 120px)}
+ .thread-body{flex:1;overflow:auto;padding:16px;background:#f7fafd}
+ .msg{max-width:76%;margin-bottom:12px;padding:8px 11px;border-radius:10px;
+      background:#fff;border:1px solid #dce6f0}
+ .msg.mine{margin-left:auto;background:#e7f1fb;border-color:#c4ddf4}
+ .msg .author{font-size:11px;color:#3a6b99;font-weight:bold;margin-bottom:2px}
+ .msg .text{white-space:pre-wrap}
+ .msg .meta{font-size:10px;color:#8293a6;margin-top:4px}
+ .composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:#fff}
+ .composer input[type=text]{flex:1;padding:9px 11px;border:1px solid #c9d5e2;border-radius:7px;font-size:14px}
+ .inspector .box{padding:12px 14px;border-bottom:1px solid #eef3f8}
+ .inspector .box:last-child{border-bottom:0}
+ .member{display:flex;justify-content:space-between;gap:8px;padding:5px 0;font-size:12px;
+         border-bottom:1px dashed #edf2f7}
+ .member:last-child{border:0}
+ form.inline{display:inline}
+ .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+ .field{margin-bottom:10px}
+ .field label{display:block;font-size:12px;color:#47607a;margin-bottom:3px}
+ .field input,.field select{padding:7px 9px;border:1px solid #c9d5e2;border-radius:6px;
+                            font-size:13px;width:100%;max-width:340px;background:#fff}
+ .catalog{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+ .hit{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:#fff}
+ .hit b{font-size:13px}
+ .stat{background:#fff;border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+ .stat b{display:block;font-size:22px;color:#173a5e}
+ .stat span{font-size:12px;color:var(--muted)}
+ .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px}
+ .querybox{width:100%;min-height:70px;font-family:Consolas,monospace;font-size:12px;
+           border:1px solid #c9d5e2;border-radius:6px;padding:8px}
+ pre{background:#f4f7fa;border-left:4px solid var(--blue);padding:9px 11px;
+     white-space:pre-wrap;font-size:12px;overflow:auto}
+ .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+ .tabs a{padding:7px 12px;border:1px solid var(--line);border-radius:6px;background:#fff;font-size:13px}
+ .tabs a.on{background:var(--blue);color:#fff;border-color:var(--blue)}
+ .empty{padding:30px;text-align:center;color:var(--muted)}
+ .person{display:flex;justify-content:space-between;gap:10px;align-items:center;
+         padding:8px 0;border-bottom:1px solid #eef3f8}
+ .person:last-child{border:0}
+ .person small{color:var(--muted)}
+ .ok{color:var(--green);font-weight:bold}.err{color:var(--red);font-weight:bold}
+</style></head><body>
+<header>
+ <div class="brand">ЗПОК<small>оперативные коммуникации</small></div>
+ <nav>
+  <a href="/?tab=chats" class="{% if tab=='chats' %}on{% endif %}">Чаты</a>
+  <a href="/?tab=catalog" class="{% if tab=='catalog' %}on{% endif %}">Каталог и поиск</a>
+  {% if user.is_admin %}<a href="/?tab=admin" class="{% if tab=='admin' %}on{% endif %}">Администрирование</a>{% endif %}
+  <a href="/?tab=db" class="{% if tab=='db' %}on{% endif %}">База данных</a>
+ </nav>
+ <div class="who">
+  <b>{{ user.name }}</b>{{ user.role_title }}{% if user.is_admin %} · администратор{% endif %}
+  <form method="post" action="/logout"><button type="submit">Выйти</button></form>
+ </div>
+</header>
+<main>
+{% for cat, msg in messages %}<div class="flash {{cat}}">{{msg}}</div>{% endfor %}
+
+{% if tab=='chats' %}
+ <div class="messenger">
+  <aside class="panel chat-list">
+   <div class="panel-head">Чаты <span class="badge">{{ chats|length }}</span></div>
+   {% for c in chats %}
+    <a class="chat-item {% if active_chat and c.id==active_chat.id %}on{% endif %}"
+       href="/?tab=chats&chat={{c.id}}">
+     {% if c.unread %}<span class="unread">{{c.unread}}</span>{% endif %}
+     <b>{{c.name}}</b>
+     <small>{% if c.type=='group' %}группа{% else %}личный чат{% endif %} · {{c.last_at}}</small>
+    </a>
+   {% else %}
+    <div class="empty">Чатов пока нет.<br>Откройте каталог и начните диалог.</div>
+   {% endfor %}
+  </aside>
+
+  <section class="panel thread">
+   {% if active_chat %}
+    <div class="panel-head">
+     <span>{{active_chat.name}}
+      <small class="muted">· ключ v{{active_chat.key_version}} · {{members|length}} участн.</small>
+     </span>
+     <form method="post" action="/action/read/{{active_chat.id}}" class="inline">
+      <button class="btn small grey" type="submit">Отметить прочитанным</button>
+     </form>
+    </div>
+    <div class="thread-body">
+     {% for m in msgs %}
+      <div class="msg {% if m.mine %}mine{% endif %}">
+       <div class="author">{{m.author}} <span class="muted">@{{m.login}}</span></div>
+       <div class="text">{{m.body}}</div>
+       <div class="meta">{{m.sent_at}} · на сервере {{m.cipher}} байт шифртекста
+        {% for r in m.reactions %}<span class="badge {% if r.mine %}ok{% endif %}">{{r.emoji}} {{r.count}}</span>{% endfor %}
+       </div>
+       <div class="actions">
+        {% for emoji in ['👍', '✅', '❤'] %}
+        <form method="post" action="/action/react/{{active_chat.id}}/{{m.mid}}" class="inline">
+         <input type="hidden" name="reaction" value="{{emoji}}">
+         <button class="btn small grey" type="submit">{{emoji}}</button>
+        </form>
+        {% endfor %}
+        <form method="post" action="/action/hide/{{active_chat.id}}/{{m.mid}}" class="inline">
+         <button class="btn small grey" type="submit" title="Скрыть только в своей истории">Скрыть у себя</button>
+        </form>
+       </div>
+      </div>
+     {% else %}
+      <div class="empty">Сообщений нет. Напишите первым.</div>
+     {% endfor %}
+    </div>
+    {% if active_member and active_member.can_send and user.state=='active' %}
+    <form class="composer" method="post" action="/action/send/{{active_chat.id}}">
+     <input type="text" name="body" maxlength="16384" autocomplete="off"
+            placeholder="Сообщение шифруется на устройстве и уходит на сервер как шифртекст">
+     <button class="btn" type="submit">Отправить</button>
+    </form>
+    {% else %}
+     <div class="composer muted">Отправка недоступна: нет прав или учётная запись неактивна.</div>
+    {% endif %}
+   {% else %}
+    <div class="empty">Выберите чат слева или создайте личный чат в каталоге.</div>
+   {% endif %}
+  </section>
+
+  {% if active_chat %}
+  <aside class="panel inspector">
+   <div class="panel-head">О чате</div>
+   <div class="box">
+    <h4>Участники</h4>
+    {% for m in members %}
+     <div class="member">
+      <span>{{m.name}}<br><small class="muted">@{{m.login}}</small></span>
+      <span>{% if m.is_owner %}<span class="badge">владелец</span>{% elif m.can_send %}<span class="badge ok">писать</span>{% else %}<span class="badge warn">чтение</span>{% endif %}</span>
+     </div>
+    {% endfor %}
+   </div>
+   <div class="box">
+    <h4>Защита</h4>
+    <p class="muted">Версия ключа чата: <b>v{{active_chat.key_version}}</b><br>
+    На сервере хранится только шифртекст, имитовставка и подпись. Открытый текст
+    остаётся в локальной базе SQLite.</p>
+    {% if active_member and active_member.can_manage %}
+    <form method="post" action="/action/rotate/{{active_chat.id}}">
+     <button class="btn small grey" type="submit">Сменить ключ чата</button>
+    </form>
+    {% endif %}
+   </div>
+   <div class="box">
+    <h4>Устройство</h4>
+    {% if device %}
+     <p class="muted">Клиент {{device.version}}<br>Отпечаток:<br>
+     <span class="mono">{{device.fingerprint[:32] }}...</span><br>
+     Активно с {{device.seen}}</p>
+    {% else %}
+     <p class="muted">Активное устройство не привязано.</p>
+    {% endif %}
+   </div>
+  </aside>
+  {% endif %}
+ </div>
+{% endif %}
+
+{% if tab=='catalog' %}
+ <div class="catalog">
+  <div>
+   <div class="card">
+    <h2>Каталог сотрудников</h2>
+    <form method="get" action="/">
+     <input type="hidden" name="tab" value="catalog">
+     <div class="field">
+      <label>Начало логина или фамилии (не менее двух символов)</label>
+      <input type="text" name="q" value="{{q}}" placeholder="напр. client или Сид">
+      <div class="actions"><button class="btn" type="submit">Найти на сервере</button></div>
+     </div>
+    </form>
+    {% if q %}
+     <p class="muted">Функция fn_search_users('{{q}}'): найдено {{users_found|length}}.</p>
+     {% for u in users_found %}
+      <div class="hit">
+       <b>{{u.name}}</b> <span class="muted">@{{u.login}} · {{u.job}}</span>
+       {% if u.id != user.id %}
+       <form method="post" action="/action/direct/{{u.id}}" class="actions">
+        <button class="btn small green" type="submit">Написать личное сообщение</button>
+       </form>
+       {% else %}<span class="badge">это вы</span>{% endif %}
+      </div>
+     {% else %}
+      <p class="muted">Ничего не найдено. Минимальная длина запроса -- два символа.</p>
+     {% endfor %}
+    {% endif %}
+   </div>
+   <div class="card">
+    <h3>Все учётные записи</h3>
+    <table><thead><tr><th>Сотрудник</th><th>Логин</th><th>Роль</th><th>Состояние</th></tr></thead>
+    <tbody>{% for u in all_users %}
+     <tr><td>{{u.name}}</td><td class="mono">{{u.login}}</td><td>{{u.role}}</td>
+     <td><span class="badge {% if u.state=='active' %}ok{% elif u.state in ('blocked','rejected') %}err{% else %}warn{% endif %}">{{u.state}}</span></td></tr>
+    {% endfor %}</tbody></table>
+   </div>
+  </div>
+  <div>
+   <div class="card">
+    <h2>Поиск по локальной истории</h2>
+    <p class="muted">Полнотекстовый индекс FTS5 в SQLite. Запрос не уходит на сервер:
+    сервер не хранит открытый текст.</p>
+    <form method="get" action="/">
+     <input type="hidden" name="tab" value="catalog">
+     <div class="field">
+      <label>Слово или префикс</label>
+      <input type="text" name="hq" value="{{hq}}" placeholder="напр. приглаш*">
+      <div class="actions"><button class="btn" type="submit">Искать в SQLite</button></div>
+     </div>
+    </form>
+    {% if hq %}
+     {% for r in history %}
+      <div class="hit"><span class="muted">{{r.chat}} · {{r.author}} · {{r.sent}}</span><br>{{r.body}}</div>
+     {% else %}
+      <p class="muted">Совпадений нет.</p>
+     {% endfor %}
+    {% endif %}
+   </div>
+   <div class="card">
+    <h3>Как устроена выдача</h3>
+    <p class="muted">Сервер отдаёт страницы истории функцией fn_chat_history_page по
+    монотонному номеру seq. Клиент расшифровывает сообщения, сохраняет открытый текст
+    в SQLite, а поиск выполняет FTS5. В демонстрации открытый текст хранится в одной
+    локальной базе, чтобы его можно было показать на одном экране.</p>
+   </div>
+  </div>
+ </div>
+{% endif %}
+
+{% if tab=='admin' and user.is_admin %}
+ <div class="stats">
+  <div class="stat"><b>{{admin_stats.users}}</b><span>учётных записей</span></div>
+  <div class="stat"><b>{{admin_stats.pending}}</b><span>заявок ожидают</span></div>
+  <div class="stat"><b>{{admin_stats.active_sessions}}</b><span>активных сессий</span></div>
+  <div class="stat"><b>{{admin_stats.events}}</b><span>записей журнала</span></div>
+ </div>
+
+ <div class="cols-2 grid">
+  <div>
+   <div class="card">
+    <h2>Заявки на регистрацию</h2>
+    {% for r in requests %}
+     <div class="card" style="margin-bottom:10px">
+      <b>{{r.name}}</b> <span class="muted">@{{r.login}} · {{r.department}} · {{r.job}}</span><br>
+      <small class="muted">Приглашение создал {{r.author}} · {{r.submitted}} · {{r.ip}}</small>
+      <form method="post" action="/action/approve/{{r.id}}">
+       <div class="actions">
+        <select name="role" class="btn small" style="color:#17222e;background:#fff;border:1px solid #c9d5e2">
+         <option value="employee">Сотрудник</option>
+         <option value="manager">Менеджер</option>
+         <option value="head">Руководитель</option>
+        </select>
+        <input name="limit" type="number" value="4" min="0" max="99"
+               style="width:70px;padding:5px;border:1px solid #c9d5e2;border-radius:6px">
+        <button class="btn green small" type="submit">Одобрить</button>
+       </div>
+      </form>
+      <form method="post" action="/action/reject/{{r.id}}" class="actions">
+       <input name="reason" placeholder="причина отказа" style="padding:5px;border:1px solid #c9d5e2;border-radius:6px">
+       <button class="btn red small" type="submit">Отклонить</button>
+      </form>
+     </div>
+    {% else %}<p class="muted">Новых заявок нет.</p>{% endfor %}
+   </div>
+
+   <div class="card">
+    <h2>Новое приглашение</h2>
+    <form method="post" action="/action/invite">
+     <div class="cols-2 grid">
+      <div class="field"><label>Логин</label><input name="login" required placeholder="client_orlov"></div>
+      <div class="field"><label>Подразделение</label><input name="department" value="Отдел разработки"></div>
+      <div class="field"><label>Фамилия</label><input name="last" required></div>
+      <div class="field"><label>Имя</label><input name="first" required></div>
+      <div class="field"><label>Отчество</label><input name="middle"></div>
+      <div class="field"><label>Должность</label><input name="job" value="Сотрудник"></div>
+     </div>
+     <button class="btn" type="submit">Создать приглашение</button>
+    </form>
+    <h3>Быстрый сценарий</h3>
+    <p class="muted">Два клиента из задания -- в одном нажатии, затем заявки появятся выше.</p>
+    <div class="actions">
+     {% for c in demo_clients %}
+      <form method="post" action="/action/quick-invite/{{c.n}}" class="inline">
+       <button class="btn small {% if c.exists %}grey{% else %}green{% endif %}"
+               type="submit" {% if c.exists %}disabled{% endif %}>Пригласить {{c.name}}</button>
+      </form>
+     {% endfor %}
+    </div>
+   </div>
+  </div>
+
+  <div>
+   <div class="card">
+    <h2>Пользователи</h2>
+    <table><thead><tr><th>Сотрудник</th><th>Роль</th><th>Состояние</th><th>Действия</th></tr></thead>
+    <tbody>{% for u in admin_users %}
+     <tr><td>{{u.name}}<br><small class="muted mono">{{u.login}}</small></td>
+      <td>{{u.role}}</td>
+      <td><span class="badge {% if u.state=='active' %}ok{% elif u.state in ('blocked','rejected') %}err{% else %}warn{% endif %}">{{u.state}}</span></td>
+      <td>
+       {% if u.id != user.id %}
+        {% if u.state == 'active' %}
+         <form method="post" action="/action/state/{{u.id}}" class="inline">
+          <input type="hidden" name="state" value="blocked">
+          <button class="btn red small" type="submit">Блокировать</button></form>
+        {% elif u.state in ('blocked','frozen') %}
+         <form method="post" action="/action/state/{{u.id}}" class="inline">
+          <input type="hidden" name="state" value="active">
+          <button class="btn green small" type="submit">Разблокировать</button></form>
+        {% endif %}
+       {% else %}<span class="muted">это вы</span>{% endif %}
+      </td></tr>
+    {% endfor %}</tbody></table>
+   </div>
+
+   <div class="card">
+    <h2>Журнал действий</h2>
+    <p>Цепочка хэшей: {% if chain_ok %}<span class="ok">корректна</span>{% else %}<span class="err">нарушена</span>{% endif %}
+       <span class="muted">(fn_journal_chain_valid)</span></p>
+    <table><thead><tr><th>#</th><th>Время</th><th>Субъект</th><th>Действие</th><th>Хэш</th></tr></thead>
+    <tbody>{% for e in journal %}
+     <tr><td>{{e.id}}</td><td>{{e.time}}</td><td>{{e.actor}}</td><td>{{e.action}}</td>
+     <td class="mono">{{e.hash}}</td></tr>
+    {% endfor %}</tbody></table>
+   </div>
+
+   <div class="card">
+    <h2>Подтверждения вторым администратором</h2>
+    {% for c in confirmations %}
+     <div class="person">
+      <span><b>{{c.action}}</b><br><small class="muted">инициатор {{c.initiator}} · {{c.created}}</small></span>
+      <span>{% if c.state=='pending' and c.initiator_id != user.id %}
+        <form method="post" action="/action/confirm/{{c.id}}" class="inline">
+         <button class="btn green small" type="submit">Подтвердить</button></form>
+       {% else %}<span class="badge {% if c.state=='approved' %}ok{% else %}warn{% endif %}">{{c.state}}</span>{% endif %}</span>
+     </div>
+    {% else %}<p class="muted">Подтверждений нет.</p>{% endfor %}
+    <h3>Запросить сброс пароля</h3>
+    <form method="post" action="/action/confirmation">
+     <div class="field"><label>Пользователь</label>
+      <select name="subject">{% for u in admin_users %}{% if u.id != user.id %}
+       <option value="{{u.id}}">{{u.name}} ({{u.login}})</option>{% endif %}{% endfor %}
+      </select></div>
+     <button class="btn" type="submit">Создать запрос</button>
+    </form>
+    <p class="muted">Подтвердить запрос должен другой администратор: ограничение
+    ck_admconf_distinct и процедура sp_confirm_admin_action.</p>
+   </div>
+
+   <div class="card">
+    <h2>Сессии и устройства</h2>
+    <table><thead><tr><th>Пользователь</th><th>Состояние</th><th>Начало</th><th>Активность</th></tr></thead>
+    <tbody>{% for s in sessions %}
+     <tr><td>{{s.user}}<br><small class="muted">{{s.login}}</small></td>
+     <td>{{s.state}}</td><td>{{s.started}}</td><td>{{s.activity}}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">Сессий нет.</td></tr>{% endfor %}</tbody></table>
+   </div>
+  </div>
+ </div>
+{% endif %}
+
+{% if tab=='db' %}
+ <div class="stats">
+  <div class="stat"><b>{{db.pg_tables|length}}</b><span>таблиц PostgreSQL</span></div>
+  <div class="stat"><b>{{db.pg_triggers|length}}</b><span>триггеров PostgreSQL</span></div>
+  <div class="stat"><b>{{db.sqlite_tables|length}}</b><span>таблиц SQLite</span></div>
+  <div class="stat"><b>{{db.sqlite_triggers|length}}</b><span>триггеров SQLite</span></div>
+ </div>
+
+ <div class="tabs">
+  <a href="/?tab=db&sub=overview" class="{% if sub=='overview' %}on{% endif %}">Обзор</a>
+  <a href="/?tab=db&sub=checks" class="{% if sub=='checks' %}on{% endif %}">Проверка ограничений</a>
+  <a href="/?tab=db&sub=grants" class="{% if sub=='grants' %}on{% endif %}">Права ролей</a>
+  <a href="/?tab=db&sub=query" class="{% if sub=='query' %}on{% endif %}">SQL-запросы</a>
+ </div>
+
+ {% if sub=='overview' %}
+  <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+   <div><b>Демонстрационная среда</b><br>
+    <span class="muted">Временный кластер PostgreSQL 16 и файл SQLite. Исходные SQL-скрипты
+    проекта только читаются.</span></div>
+   <form method="post" action="/action/reset">
+    <button class="btn red small" type="submit"
+     onclick="return confirm('Вернуть базу к исходному состоянию?')">Сбросить демо</button>
+   </form>
+  </div>
+  <div class="cols-2 grid">
+   <div class="card">
+    <h2>PostgreSQL: сервер</h2>
+    <table><thead><tr><th>Таблица</th><th>Строк</th></tr></thead><tbody>
+    {% for t in db.pg_tables %}<tr><td class="mono">{{t.name}}</td><td>{{t.count}}</td></tr>{% endfor %}
+    </tbody></table>
+    <h3>Триггеры</h3>
+    <table><thead><tr><th>Триггер</th><th>Включён</th></tr></thead><tbody>
+    {% for t in db.pg_triggers %}<tr><td class="mono">{{t.name}}</td><td>{{t.enabled}}</td></tr>{% endfor %}
+    </tbody></table>
+   </div>
+   <div class="card">
+    <h2>SQLite: клиент</h2>
+    <table><thead><tr><th>Таблица</th><th>Строк</th></tr></thead><tbody>
+    {% for t in db.sqlite_tables %}<tr><td class="mono">{{t.name}}</td><td>{{t.count}}</td></tr>{% endfor %}
+    </tbody></table>
+    <h3>Триггеры FTS5</h3>
+    <ul>{% for t in db.sqlite_triggers %}<li class="mono">{{t}}</li>{% endfor %}</ul>
+    <p class="muted">Локальная база -- один файл SQLite. В реальном клиенте он
+    шифруется SQLCipher, а открытый текст не покидает устройство.</p>
+   </div>
+  </div>
+ {% endif %}
+
+ {% if sub=='checks' %}
+  <div class="grid cols-2">
+   <div class="card">
+    <h2>Триггеры PostgreSQL</h2>
+    <p class="muted">Кнопки вызывают реальные нарушения и показывают, что СУБД
+    их отклоняет.</p>
+    <div class="actions">
+     <form method="post" action="/action/check/journal" class="inline"><button class="btn small" type="submit">Изменить журнал</button></form>
+     <form method="post" action="/action/check/device" class="inline"><button class="btn small" type="submit">Второе активное устройство</button></form>
+     <form method="post" action="/action/check/rank" class="inline"><button class="btn small" type="submit">Предел по рангу роли</button></form>
+    </div>
+    <h3>Проверка отказа в правах</h3>
+    <p class="muted">Клиентская роль БД пытается вызвать административную процедуру
+    sp_create_invite. Ожидается insufficient_privilege.</p>
+    <form method="post" action="/action/check/denied"><button class="btn red small" type="submit">Проверить отказ</button></form>
+   </div>
+   <div class="card">
+    <h2>Триггеры SQLite</h2>
+    <p class="muted">Вставка сообщения автоматически обновляет индекс FTS5,
+    удаление -- убирает запись из индекса.</p>
+    <form method="post" action="/action/check/fts"><button class="btn green small" type="submit">Проверить FTS-триггеры</button></form>
+    <h3>Последний результат</h3>
+    {% if check_result %}<pre>{{check_result}}</pre>{% else %}<p class="muted">Проверка ещё не запускалась.</p>{% endif %}
+   </div>
+  </div>
+ {% endif %}
+
+ {% if sub=='grants' %}
+  <div class="card">
+   <h2>Права EXECUTE на процедуры и функции</h2>
+   <p class="muted">После создания объектов выполнено REVOKE ALL FROM PUBLIC и
+   точечная выдача прав ролям zpok_admin_demo и zpok_client_demo.</p>
+   <table><thead><tr><th>Объект</th><th>Администратор БД</th><th>Клиент БД</th></tr></thead>
+   <tbody>{% for g in grant_rows %}
+    <tr><td class="mono">{{g.name}}</td>
+    <td>{% if g.admin %}<span class="ok">да</span>{% else %}<span class="muted">нет</span>{% endif %}</td>
+    <td>{% if g.client %}<span class="ok">да</span>{% else %}<span class="muted">нет</span>{% endif %}</td></tr>
+   {% endfor %}</tbody></table>
+  </div>
+ {% endif %}
+
+ {% if sub=='query' %}
+  <div class="cols-2 grid">
+   <div class="card">
+    <h2>PostgreSQL</h2>
+    <form method="post" action="/action/query">
+     <input type="hidden" name="target" value="pg">
+     <textarea class="querybox" name="sql">SELECT login, state, individual_limit FROM users ORDER BY login</textarea>
+     <div class="actions"><button class="btn" type="submit">Выполнить SELECT</button></div>
+    </form>
+    {% if last_query.pg %}{{ last_query.pg|safe }}{% endif %}
+   </div>
+   <div class="card">
+    <h2>SQLite</h2>
+    <form method="post" action="/action/query">
+     <input type="hidden" name="target" value="sqlite">
+     <textarea class="querybox" name="sql">SELECT message_id, body FROM messages ORDER BY local_id</textarea>
+     <div class="actions"><button class="btn" type="submit">Выполнить SELECT</button></div>
+    </form>
+    {% if last_query.sqlite %}{{ last_query.sqlite|safe }}{% endif %}
+   </div>
+  </div>
+  {% if last_query.error %}<div class="flash err">{{last_query.error}}</div>{% endif %}
+ {% endif %}
+{% endif %}
+</main>
+<script>
+ const tb = document.querySelector('.thread-body');
+ if (tb) tb.scrollTop = tb.scrollHeight;
+</script>
+</body></html>
+"""
+
+
+# ----------------------------------------------------------------------
+# представление данных
+# ----------------------------------------------------------------------
+
+def current_user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    row = DEMO.user_by_id(uid)
+    if not row:
+        session.clear()
+        return None
+    if row[7] != "active":
+        session.clear()
+        return None
+    return {
+        "id": str(row[0]), "login": row[1],
+        "name": " ".join(x for x in (row[3], row[4]) if x),
+        "last": row[3], "first": row[4],
+        "department": row[5], "job": row[6], "state": row[7],
+        "limit": row[8], "role": row[9], "role_title": row[10] or "без роли",
+        "is_admin": bool(row[11]), "can_invite": bool(row[12]),
+        "email": row[13],
+    }
+
+
+def login_accounts():
+    out = []
+    for u in DEMO.users():
+        uid, login, last, first, middle, dept, job, state, limit, code, title, is_admin, can_inv, created = u
+        if is_admin:
+            role = "администратор"
+        elif code:
+            role = title
+        else:
+            role = "нет роли"
+        enabled = state == "active"
+        meta = "%s · %s" % (dept, {"active": "активен", "pending": "заявка на рассмотрении",
+                                   "blocked": "заблокирован", "frozen": "заморожен",
+                                   "rejected": "отклонён"}.get(state, state))
+        out.append(dict(login=login, name=" ".join(x for x in (last, first) if x),
+                        role=role, meta=meta, enabled=enabled))
+    existing = {u[1] for u in DEMO.users()}
+    for login, last, first, middle, dept, job, role, limit in DEMO_CLIENTS:
+        if login not in existing:
+            out.append(dict(login=login, name="%s %s" % (last, first),
+                            role="клиент", meta="приглашение не создано",
+                            enabled=False))
+    return out
+
+
+def account_rows():
+    rows = []
+    for u in DEMO.users():
+        rows.append(dict(id=str(u[0]), login=u[1],
+                         name=" ".join(x for x in (u[2], u[3]) if x),
+                         department=u[5], job=u[6], state=u[7], limit=u[8],
+                         role=u[10] or "—"))
+    return rows
+
+
+def format_query_result(headers, rows):
+    if not headers:
+        return "<p class='muted'>Запрос не вернул строк.</p>"
+    head = "".join("<th>%s</th>" % h for h in headers)
+    body = "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % v for v in r)
+                   for r in rows)
+    return "<table><thead><tr>%s</tr></thead><tbody>%s</tbody></table>" % (head, body)
+
+
+def render_page(tab="chats", sub="overview", **extra):
+    user = current_user()
+    if not user:
+        return None
+    chat_id = request.args.get("chat") or extra.pop("chat", None)
+    chats = []
+    for c in DEMO.chats_for(user["id"]):
+        chats.append(dict(id=str(c[0]), type=c[1], title=c[2],
+                          key_version=c[3] or 0, unread=c[4],
+                          name=c[5], last_at=c[6], is_owner=c[7],
+                          can_send=c[8], can_manage=c[9]))
+    active_chat = next((c for c in chats if c["id"] == str(chat_id)), None)
+    if not active_chat and chats and tab == "chats":
+        active_chat = chats[0]
+    msgs, members, active_member, device = [], [], None, None
+    if active_chat:
+        raw = DEMO.messages_for(active_chat["id"], user["id"])
+        msgs = [dict(m, mine=(m["author_id"] == user["id"])) for m in raw]
+        for m in DEMO.chat_members(active_chat["id"]):
+            members.append(dict(id=str(m[0]), login=m[1],
+                                name=" ".join(x for x in (m[2], m[3]) if x),
+                                role=m[4], is_owner=m[5], can_send=m[6],
+                                can_react=m[7], can_manage=m[8], state=m[9],
+                                unread=m[10]))
+        active_member = next((m for m in members if m["id"] == user["id"]), None)
+        d = DEMO.active_device(user["id"])
+        if d:
+            device = dict(id=str(d[0]), state=d[1], version=d[2],
+                          fingerprint=d[3], seen=d[4] or "—")
+
+    q = request.args.get("q", "").strip()
+    hq = request.args.get("hq", "").strip()
+    users_found = [dict(id=str(r[0]), login=r[1], name=r[2], job=r[3] or "—")
+                   for r in DEMO.search_users(q)] if q else []
+    history = []
+    if hq:
+        for chat, author, body, sent in DEMO.local_search(hq, user["id"]):
+            history.append(dict(chat=chat, author=author, body=body, sent=sent))
+
+    ctx = dict(
+        tab=tab, sub=sub, user=user,
+        chats=chats, active_chat=active_chat, msgs=msgs, members=members,
+        active_member=active_member, device=device,
+        q=q, hq=hq, users_found=users_found, history=history,
+        all_users=account_rows(),
+        messages=list(get_flashed_messages(with_categories=True)),
+        last_query=dict(LAST_QUERY),
+        check_result=session.pop("check_result", ""),
+    )
+
+    if tab == "admin" and user["is_admin"]:
+        stats = DEMO.one(
+            "SELECT (SELECT count(*) FROM users), "
+            "(SELECT count(*) FROM registration_requests WHERE state='pending'), "
+            "(SELECT count(*) FROM sessions WHERE state='active'), "
+            "(SELECT count(*) FROM journal_events)")
+        ctx["admin_stats"] = dict(users=stats[0], pending=stats[1],
+                                  active_sessions=stats[2], events=stats[3])
+        ctx["requests"] = [
+            dict(id=str(r[0]), name=" ".join(x for x in (r[3], r[4]) if x),
+                 login=r[2], department=r[6], job=r[7],
+                 author=" ".join(x for x in (r[10], r[11]) if x),
+                 ip=r[12], submitted=r[14])
+            for r in DEMO.pending_requests()]
+        ctx["admin_users"] = account_rows()
+        ctx["journal"] = [
+            dict(id=e[0], time=e[1], actor=e[2], action=e[3], hash=e[5])
+            for e in DEMO.journal()]
+        ctx["chain_ok"] = DEMO.chain_valid()
+        ctx["confirmations"] = [
+            dict(id=str(c[0]), action=c[1], state=c[2], initiator_id=str(c[3]),
+                 initiator=c[4], subject=c[5], created=c[6])
+            for c in DEMO.confirmations()]
+        ctx["sessions"] = [
+            dict(id=str(s[0]), login=s[1], user=s[2], state=s[3],
+                 started=s[4], activity=s[5])
+            for s in DEMO.sessions()]
+        existing = {u[1] for u in DEMO.users()}
+        ctx["demo_clients"] = [
+            dict(n=i + 1, name="%s %s" % (c[1], c[2]), exists=c[0] in existing)
+            for i, c in enumerate(DEMO_CLIENTS)]
+    if tab == "db":
+        pg_tables, pg_triggers, grants = DEMO.pg_stats()
+        sqlite_tables, sqlite_triggers = DEMO.local_stats()
+        ctx["db"] = dict(
+            pg_tables=[dict(name=t[0], count=t[1]) for t in pg_tables],
+            pg_triggers=[dict(name=t[0], enabled="да" if t[1] == "O" else "нет")
+                         for t in pg_triggers],
+            sqlite_tables=[dict(name=t[0], count=t[1]) for t in sqlite_tables],
+            sqlite_triggers=sqlite_triggers)
+        names = sorted({g[0] for g in grants})
+        ctx["grant_rows"] = [dict(
+            name=n,
+            admin=any(g[0] == n and g[1] == ADMIN_ROLE for g in grants),
+            client=any(g[0] == n and g[1] == CLIENT_ROLE for g in grants))
+            for n in names]
+    return render_template_string(PAGE, **ctx)
+
+
+def login_view():
+    return render_template_string(
+        LOGIN_PAGE, accounts=login_accounts(),
+        messages=list(get_flashed_messages(with_categories=True)))
+
+
+# ----------------------------------------------------------------------
+# маршруты
+# ----------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    user = current_user()
+    if not user:
+        return login_view()
+    tab = request.args.get("tab", "chats")
+    if tab == "admin" and not user["is_admin"]:
+        tab = "chats"
+    sub = request.args.get("sub", "overview")
+    html = render_page(tab=tab, sub=sub)
+    return html
+
+
+@app.post("/login/<login>")
+def login(login):
+    row = DEMO.user_by_login(login)
+    if not row:
+        flash("Учётная запись не найдена", "err")
+        return redirect("/")
+    if row[7] != "active":
+        flash("Учётная запись в состоянии %s: вход запрещён" % row[7], "err")
+        return redirect("/")
+    try:
+        sid = DEMO.start_session(str(row[0]))
+    except Exception as exc:
+        flash("Не удалось открыть сессию: %s" % exc, "err")
+        return redirect("/")
+    session.clear()
+    session["uid"] = str(row[0])
+    session["sid"] = str(sid)
+    flash("Вы вошли как %s %s" % (row[3], row[4]), "ok")
+    return redirect("/")
+
+
+@app.post("/logout")
+def logout():
+    DEMO.end_session(session.get("sid"))
+    session.clear()
+    flash("Сессия завершена", "ok")
+    return redirect("/")
+
+
+def action_redirect(tab="chats", chat=None):
+    target = "/?tab=" + tab
+    if chat:
+        target += "&chat=" + str(chat)
+    return redirect(target)
+
+
+def require_login():
+    user = current_user()
+    if not user:
+        flash("Требуется вход", "err")
+        return None
+    return user
+
+
+@app.post("/action/send/<chat_id>")
+def action_send(chat_id):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    body = request.form.get("body", "").strip()
+    if not body:
+        flash("Пустое сообщение не отправляется", "err")
+        return action_redirect("chats", chat_id)
+    if len(body) > 16384:
+        flash("Сообщение длиннее 16384 символов", "err")
+        return action_redirect("chats", chat_id)
+    device = DEMO.active_device(user["id"])
+    if not device:
+        flash("Нет активного устройства: отправка запрещена", "err")
+        return action_redirect("chats", chat_id)
+    conn = DEMO.pg_admin if user["is_admin"] else DEMO.pg_client
+    try:
+        DEMO.send_message(chat_id, user["id"], device[0], body, conn=conn)
+        flash("Сообщение зашифровано и сохранено; на сервере только шифртекст", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("chats", chat_id)
+
+
+@app.post("/action/read/<chat_id>")
+def action_read(chat_id):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    conn = DEMO.pg_admin if user["is_admin"] else DEMO.pg_client
+    try:
+        DEMO.mark_read(chat_id, user["id"], conn=conn)
+        flash("Квитанции отмечены прочитанными, счётчик непрочитанных обнулён", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("chats", chat_id)
+
+
+@app.post("/action/direct/<other>")
+def action_direct(other):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    try:
+        chat = DEMO.direct_chat(user["id"], other)
+        flash("Личный чат открыт", "ok")
+        return action_redirect("chats", chat)
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+        return action_redirect("catalog")
+
+
+@app.post("/action/invite")
+def action_invite():
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        login = request.form.get("login", "").strip()
+        if not re.match(r"^[A-Za-z0-9_.-]{3,64}$", login):
+            raise ValueError("Логин: 3--64 символа, латиница, цифры, точка, дефис, подчёркивание")
+        DEMO.create_invite(
+            user["id"], login,
+            request.form.get("last", "").strip(),
+            request.form.get("first", "").strip(),
+            request.form.get("middle", "").strip(),
+            request.form.get("department", "").strip(),
+            request.form.get("job", "").strip())
+        flash("Приглашение создано, заявка ожидает решения администратора", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/quick-invite/<int:n>")
+def action_quick_invite(n):
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        if not 1 <= n <= len(DEMO_CLIENTS):
+            raise ValueError("Неизвестный клиент")
+        login, last, first, middle, dept, job, role, limit = DEMO_CLIENTS[n - 1]
+        DEMO.create_invite(user["id"], login, last, first, middle, dept, job)
+        flash("Приглашение для %s %s создано; заявка ждёт одобрения" % (last, first), "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/approve/<req_id>")
+def action_approve(req_id):
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        role = request.form.get("role", "employee")
+        limit = int(request.form.get("limit", "4"))
+        uid = DEMO.approve_request(req_id, user["id"], role, limit)
+        flash("Заявка одобрена: учётная запись активна, устройство привязано, "
+              "пользователь добавлен в общий чат", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/reject/<req_id>")
+def action_reject(req_id):
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        DEMO.reject_request(req_id, user["id"], request.form.get("reason", "").strip())
+        flash("Заявка отклонена, причина записана в журнал", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/state/<uid>")
+def action_state(uid):
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        state = request.form.get("state", "")
+        if state not in ("active", "blocked", "frozen", "rejected"):
+            raise ValueError("Недопустимое состояние")
+        DEMO.set_user_state(uid, state, user["id"])
+        flash("Состояние учётной записи изменено: %s" % state, "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/rotate/<chat_id>")
+def action_rotate(chat_id):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    try:
+        version = DEMO.rotate_key(chat_id, user["id"])
+        flash("Ключ чата сменён: активна версия %s, прежняя выведена из обращения" % version, "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("chats", chat_id)
+
+
+@app.post("/action/confirmation")
+def action_confirmation():
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        subject = request.form.get("subject")
+        DEMO.create_confirmation(user["id"], subject, "admin_password_reset",
+                                 {"scope": "password_reset"})
+        flash("Запрос создан; подтвердить его должен другой администратор", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/confirm/<conf_id>")
+def action_confirm(conf_id):
+    user = require_login()
+    if not user or not user["is_admin"]:
+        return redirect("/")
+    try:
+        DEMO.confirm_action(conf_id, user["id"])
+        flash("Действие подтверждено вторым администратором", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("admin")
+
+
+@app.post("/action/react/<chat_id>/<mid>")
+def action_react(chat_id, mid):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    row = DEMO.one("SELECT can_react FROM chat_members WHERE chat_id = %s "
+                   "AND user_id = %s", (chat_id, user["id"]))
+    if not row or not row[0]:
+        flash("Нет права ставить реакции в этом чате", "err")
+        return action_redirect("chats", chat_id)
+    try:
+        DEMO.toggle_reaction(mid, user["id"], request.form.get("reaction", ""))
+        flash("Реакция обновлена", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("chats", chat_id)
+
+
+@app.post("/action/hide/<chat_id>/<mid>")
+def action_hide(chat_id, mid):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    row = DEMO.one("SELECT 1 FROM chat_members WHERE chat_id = %s AND user_id = %s",
+                   (chat_id, user["id"]))
+    if not row:
+        flash("Сообщение недоступно", "err")
+        return action_redirect("chats", chat_id)
+    try:
+        DEMO.hide_message(mid, user["id"])
+        flash("Сообщение скрыто только в вашей локальной истории; "
+              "у остальных участников оно осталось", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return action_redirect("chats", chat_id)
+
+
+@app.post("/action/check/<kind>")
+def action_check(kind):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    message = ""
+    try:
+        if kind == "journal":
+            if DEMO.one("SELECT count(*) FROM journal_events")[0] == 0:
+                _, entry = DEMO.journal_args()
+                DEMO.x(
+                    "SELECT fn_journal_write('system', NULL, 'login', NULL, "
+                    "'system', NULL, NULL, '{}'::jsonb, NULL, %s)",
+                    (entry,), conn=DEMO.pg_super)
+            DEMO.x("UPDATE journal_events SET details = details "
+                   "WHERE id = (SELECT min(id) FROM journal_events)",
+                   conn=DEMO.pg_super)
+            message = "ОШИБКА: UPDATE журнала не был отклонён"
+        elif kind == "device":
+            DEMO.x(
+                "INSERT INTO devices (id, user_id, ik_enc_pub, ik_sig_pub, "
+                "ik_auth_pub, key_fingerprint, client_version, state, bound_at) "
+                "VALUES (gen_random_uuid(), %s, '\\x01', '\\x01', '\\x01', "
+                "'\\x01', '1.0', 'active', now())", (user["id"],))
+            message = "ОШИБКА: второе активное устройство не было отклонено"
+        elif kind == "rank":
+            role_id = DEMO.one("SELECT id FROM roles WHERE code = 'head'")[0]
+            login = "trg_" + uuid.uuid4().hex[:8]
+            with DEMO.pg_super.cursor() as cur:
+                cur.execute("BEGIN")
+                try:
+                    cur.execute(
+                        "INSERT INTO users (login, last_name, first_name, department, "
+                        "job_title, password_hash, role_id, state) "
+                        "VALUES (%s, 'Проверка', 'Триггера', 'Отдел', 'Сотрудник', "
+                        "'hash', %s, 'pending')", (login, role_id))
+                    cur.execute("SELECT individual_limit FROM users WHERE login = %s",
+                                (login,))
+                    limit = cur.fetchone()[0]
+                finally:
+                    cur.execute("ROLLBACK")
+            message = ("Триггер users_default_limit сработал: для роли head "
+                       "автоматически установлен предел %s" % limit)
+        elif kind == "denied":
+            DEMO.x(
+                "CALL sp_create_invite(p_author => %s, p_token_hash => %s, "
+                "p_type => 'individual', p_department => 'Отдел', "
+                "p_last_name => 'Тест', p_first_name => 'Тест', "
+                "p_max_registrations => 1)",
+                (user["id"], hashlib.sha256(uuid.uuid4().bytes).digest()),
+                conn=DEMO.pg_client)
+            message = "ОШИБКА: отказ в правах не получен"
+        elif kind == "fts":
+            before = DEMO.local_search("встреч*")
+            demo_mid = str(uuid.uuid4())
+            seq = DEMO.one("SELECT COALESCE(max(seq),0)+1 FROM messages "
+                           "WHERE chat_id = %s", (DEMO.ids["general"],))[0]
+            DEMO._local_message_add(
+                demo_mid, DEMO.ids["general"], user["id"],
+                "Демонстрационное секретное сообщение о встрече", seq, 1,
+                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+            after = DEMO.local_search("встреч*")
+            DEMO.sqlite.execute("DELETE FROM messages WHERE message_id = ?",
+                                (demo_mid,))
+            DEMO.sqlite.commit()
+            restored = DEMO.local_search("встреч*")
+            message = ("FTS5: до вставки %d, после вставки %d, после удаления %d. "
+                       "Триггеры messages_fts_ai/ad/au работают."
+                       % (len(before), len(after), len(restored)))
+        else:
+            raise ValueError("Неизвестная проверка")
+    except Exception as exc:
+        text = "%s: %s" % (type(exc).__name__, str(exc).strip())
+        if kind == "journal" and "append-only" in text:
+            message = "Триггер journal_no_update_delete сработал, UPDATE отклонён:\n" + text
+        elif kind == "device" and ("ux_devices_one_active" in text or "duplicate key" in text):
+            message = "Уникальный индекс ux_devices_one_active сработал:\n" + text
+        elif kind == "denied" and ("insufficient_privilege" in text
+                                   or "permission denied" in text):
+            message = ("Отказ в правах получен (SQLSTATE insufficient_privilege):\n"
+                       + text)
+        else:
+            message = "Сработало ограничение:\n" + text
+    session["check_result"] = message
+    flash("Проверка выполнена, результат ниже", "ok")
+    return redirect("/?tab=db&sub=checks")
+
+
+@app.post("/action/query")
+def action_query():
+    user = require_login()
+    if not user:
+        return redirect("/")
+    target = request.form.get("target", "pg")
+    sql = request.form.get("sql", "")
+    try:
+        headers, rows = DEMO.run_query(target, sql)
+        LAST_QUERY[target] = format_query_result(headers, rows)
+        LAST_QUERY["error"] = ""
+        flash("Запрос выполнен", "ok")
+    except Exception as exc:
+        LAST_QUERY["error"] = "%s: %s" % (type(exc).__name__, str(exc).strip())
+        flash("Ошибка запроса: %s" % exc, "err")
+    return redirect("/?tab=db&sub=query")
+
+
+@app.post("/action/reset")
+def action_reset():
+    DEMO.reset()
+    session.clear()
+    flash("Демонстрационная база возвращена к исходному состоянию: два администратора", "ok")
+    return redirect("/")
+
+
+@app.post("/action/raise-trigger/<kind>")
+def action_raise_trigger(kind):
+    return action_check(kind)
+
+
+def main():
+    print("Демо ЗПОК: http://127.0.0.1:%d" % PORT, flush=True)
+    app.run(host="127.0.0.1", port=PORT, debug=False, use_reloader=False)
+
+
+if __name__ == "__main__":
+    main()

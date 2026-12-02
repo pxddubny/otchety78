@@ -44,8 +44,8 @@ BEGIN
 END
 $$;
 
--- Проверка прав на отправку сообщения: активный пользователь --
- участник чата с правом can_send и неархивированный чат.
+-- Проверка прав на отправку сообщения: активный пользователь,
+-- участник чата с правом can_send и неархивированный чат.
 CREATE OR REPLACE FUNCTION fn_can_send(p_chat uuid, p_user uuid)
 RETURNS boolean
 LANGUAGE sql STABLE AS $$

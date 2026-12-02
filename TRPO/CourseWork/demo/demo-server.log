@@ -1,0 +1,12 @@
+Демо ЗПОК: http://127.0.0.1:8765
+ * Serving Flask app 'app'
+ * Debug mode: off
+[31m[1mWARNING: This is a development server. Do not use it in a production deployment. Use a production WSGI server instead.[0m
+ * Running on http://127.0.0.1:8765
+[33mPress CTRL+C to quit[0m
+127.0.0.1 - - [01/Dec/2026 17:16:38] "[33mPOST /action/proc/read_client2 HTTP/1.1[0m" 404 -
+127.0.0.1 - - [01/Dec/2026 17:16:42] "GET / HTTP/1.1" 200 -
+127.0.0.1 - - [01/Dec/2026 17:16:46] "[32mPOST /login/admin_ivanov HTTP/1.1[0m" 302 -
+127.0.0.1 - - [01/Dec/2026 17:16:46] "GET / HTTP/1.1" 200 -
+127.0.0.1 - - [01/Dec/2026 17:16:58] "GET /?tab=catalog HTTP/1.1" 200 -
+127.0.0.1 - - [01/Dec/2026 17:17:01] "GET /?tab=chats HTTP/1.1" 200 -
