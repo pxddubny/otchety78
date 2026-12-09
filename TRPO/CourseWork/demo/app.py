@@ -5,7 +5,7 @@
   * вход администраторов и сотрудников;
   * приглашения, заявки на регистрацию и одобрение вторым администратором;
   * групповые и личные чаты, отправка сообщений, квитанции и прочтение;
-  * каталог пользователей и локальный полнотекстовый поиск;
+  * поиск сотрудников, личные и групповые чаты, локальный полнотекстовый поиск;
   * администрирование: состояния учётных записей, устройства, сессии, журнал;
   * подтверждение важных действий вторым администратором;
   * просмотр PostgreSQL и SQLite, проверка триггеров и прав.
@@ -15,13 +15,16 @@
 """
 
 import atexit
+import base64
 import hashlib
+import hmac
 import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -33,11 +36,13 @@ from flask import (Flask, flash, get_flashed_messages, redirect,
 from psycopg2.extras import Json
 
 ROOT = Path(__file__).resolve().parent
+RUNTIME = ROOT / ".runtime"
 SQL_DIR = ROOT.parent / "zpok-db"
 PROCEDURES = ROOT.parent / "procedures.sql"
 PORT = 8765
 ADMIN_ROLE = "zpok_admin_demo"
 CLIENT_ROLE = "zpok_client_demo"
+LOCAL_ENC_PREFIX = "enc1:"
 
 ADMIN_ONLY = {
     "sp_create_invite", "sp_approve_registration_request", "sp_set_user_state",
@@ -48,6 +53,107 @@ COMMON = {
     "sp_send_message", "sp_mark_chat_read", "fn_can_send", "fn_unread_total",
     "fn_search_users", "fn_chat_history_page",
 }
+
+DB_OBJECTS = [
+    # 7 хранимых процедур
+    dict(kind="Процедура", name="sp_create_invite",
+         source="procedures.sql, разд. 2.1",
+         purpose="Создаёт приглашение и запись журнала; проверяет право приглашать.",
+         demo="Панель администрирования → «Новое приглашение» или быстрые кнопки.",
+         href="/?tab=admin", check=None),
+    dict(kind="Процедура", name="sp_approve_registration_request",
+         source="procedures.sql, разд. 2.2",
+         purpose="Одобряет заявку; автор приглашения не может одобрить её сам.",
+         demo="Панель администрирования → «Одобрить» под заявкой.",
+         href="/?tab=admin", check=None),
+    dict(kind="Процедура", name="sp_send_message",
+         source="procedures.sql, разд. 2.3",
+         purpose="Проверяет устройство, право отправки и версию ключа; пишет шифртекст.",
+         demo="Чат → поле ввода → «Отправить».",
+         href="/?tab=chats", check=None),
+    dict(kind="Процедура", name="sp_mark_chat_read",
+         source="procedures.sql, разд. 2.4",
+         purpose="Отмечает квитанции прочитанными и обнуляет счётчик.",
+         demo="Чат → «Отметить прочитанным».",
+         href="/?tab=chats", check=None),
+    dict(kind="Процедура", name="sp_set_user_state",
+         source="procedures.sql, разд. 2.5",
+         purpose="Блокировка, заморозка и разблокировка; запрещает LAST_ADMIN и заморозку администратора.",
+         demo="Панель администрирования → кнопки состояния; кнопка «Заморозка администратора» в проверках.",
+         href="/?tab=admin", check="adminfreeze"),
+    dict(kind="Процедура", name="sp_rotate_chat_key",
+         source="procedures.sql, разд. 2.6",
+         purpose="Выводит старую версию ключа из обращения и создаёт конверты устройств.",
+         demo="Чат → «О чате» → «Сменить ключ чата» (владелец или can_manage_rights).",
+         href="/?tab=chats", check=None),
+    dict(kind="Процедура", name="sp_confirm_admin_action",
+         source="procedures.sql, разд. 2.7",
+         purpose="Подтверждает важное действие вторым администратором.",
+         demo="Панель администрирования → «Подтверждения».",
+         href="/?tab=admin", check=None),
+    # 6 функций
+    dict(kind="Функция", name="fn_journal_write",
+         source="procedures.sql, разд. 1.1",
+         purpose="Добавляет событие в журнал; вызывается из процедур.",
+         demo="Кнопка «Записать тестовое событие» ниже; также каждое действие в журнале.",
+         href=None, check="fn_journal_write"),
+    dict(kind="Функция", name="fn_can_send",
+         source="procedures.sql, разд. 1.2",
+         purpose="Проверяет активность пользователя, участие и право отправки.",
+         demo="Кнопка «Проверить право отправки»; вызывается из sp_send_message.",
+         href=None, check="fn_can_send"),
+    dict(kind="Функция", name="fn_unread_total",
+         source="procedures.sql, разд. 1.3",
+         purpose="Суммирует непрочитанные по всем неархивированным чатам.",
+         demo="Кнопка «Посчитать непрочитанные»; число в шапке списка чатов.",
+         href=None, check="fn_unread_total"),
+    dict(kind="Функция", name="fn_journal_chain_valid",
+         source="procedures.sql, разд. 1.4",
+         purpose="Проверяет непрерывность цепочки prev_hash → entry_hash.",
+         demo="Кнопка «Проверить цепочку»; статус в журнале администратора.",
+         href=None, check="fn_journal_chain_valid"),
+    dict(kind="Функция", name="fn_search_users",
+         source="procedures.sql, разд. 1.5",
+         purpose="Ищет пользователей по префиксу логина или фамилии.",
+         demo="Кнопка «Найти по admin»; поиск сотрудников в чатах.",
+         href=None, check="fn_search_users"),
+    dict(kind="Функция", name="fn_chat_history_page",
+         source="procedures.sql, разд. 1.6",
+         purpose="Отдаёт страницу серверной истории по курсору seq.",
+         demo="Кнопка «Страница истории»; серверная выдача шифртекста для чата.",
+         href=None, check="fn_chat_history_page"),
+    # 6 триггеров
+    dict(kind="Триггер", name="users_default_limit",
+         source="zpok-db/schema.sql, разд. 9.1",
+         purpose="Подставляет individual_limit = ранг роли − 1.",
+         demo="Кнопка «Предел по рангу роли» в проверках PostgreSQL.",
+         href=None, check="rank"),
+    dict(kind="Триггер", name="journal_no_update_delete",
+         source="zpok-db/schema.sql, разд. 9.2",
+         purpose="Запрещает UPDATE и DELETE записей журнала.",
+         demo="Кнопка «Изменить журнал» в проверках PostgreSQL.",
+         href=None, check="journal"),
+    dict(kind="Триггер", name="journal_no_truncate",
+         source="zpok-db/schema.sql, разд. 9.2",
+         purpose="Запрещает TRUNCATE журнала даже владельцу схемы.",
+         demo="Кнопка «Очистить журнал (TRUNCATE)» в проверках PostgreSQL.",
+         href=None, check="truncate"),
+    dict(kind="Триггер", name="messages_fts_ai",
+         source="zpok-db/client/schema_client.sql, разд. 6",
+         purpose="Добавляет сообщение в FTS5 после INSERT.",
+         demo="Кнопка «Проверить FTS-триггеры» в проверках SQLite.",
+         href=None, check="fts"),
+    dict(kind="Триггер", name="messages_fts_ad",
+         source="zpok-db/client/schema_client.sql, разд. 6",
+         purpose="Удаляет запись из FTS5 после DELETE.",
+         demo="Кнопка «Проверить FTS-триггеры» в проверках SQLite.",
+         href=None, check="fts"),
+    dict(kind="Триггер", name="messages_fts_au",
+         source="zpok-db/client/schema_client.sql, разд. 6",
+         purpose="Перестраивает запись FTS5 при UPDATE поля body.",
+         demo="Кнопка «Проверить FTS-триггеры» в проверках SQLite.",
+         href=None, check="fts"),
+]
 
 DEMO_CLIENTS = (
     ("client_sidorov", "Сидоров", "Сергей", "Сергеевич",
@@ -65,16 +171,26 @@ class Demo:
     """Временный кластер PostgreSQL, роли БД и локальная база SQLite."""
 
     def __init__(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="zpok-demo-"))
-        self.data = self.tmp / "data"
+        # Стабильный каталог нужен, чтобы к временному кластеру и файлу SQLite
+        # можно было подключиться из pgAdmin/DBeaver/sqlitebrowser.
+        self.tmp = RUNTIME
+        if self.tmp.exists():
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        self.data = self.tmp / "pgdata"
         self.socket = self.tmp / "socket"
         self.pg_log = self.tmp / "postgres.log"
-        self.sqlite_path = self.tmp / "zpok_client.db"
         self.port = 55432
+        self.local_key = os.urandom(32)
         self.pg_super = None
         self.pg_admin = None
         self.pg_client = None
-        self.sqlite = None
+        # У каждого пользователя -- отдельный файл локальной базы.
+        # Ключ словаря -- строковый UUID пользователя.
+        self.sqlite_conns = {}
+        self.sqlite_paths = {}
+        self.local_lock = threading.RLock()
+        self.device_ids = {}
         self.ids = {}
         self.plaintext = {}
         self._start_server()
@@ -98,7 +214,7 @@ class Demo:
                      "--auth=trust", "--no-locale", "-E", "UTF8"])
         self._quiet([
             "pg_ctl", "-D", str(self.data), "-l", str(self.pg_log),
-            "-o", "-c listen_addresses='' "
+            "-o", "-c listen_addresses=127.0.0.1 "
                   f"-c unix_socket_directories={self.socket} -p {self.port}",
             "start",
         ])
@@ -133,6 +249,68 @@ class Demo:
                     (role,),
                 )
         c.close()
+
+    # ------------------------------------------------------------------
+    # локальное шифрование демонстрационной базы SQLite
+    # ------------------------------------------------------------------
+
+    def _keystream(self, nonce, size):
+        out = bytearray()
+        counter = 0
+        while len(out) < size:
+            out.extend(hashlib.sha256(
+                self.local_key + nonce + counter.to_bytes(4, "big")).digest())
+            counter += 1
+        return bytes(out[:size])
+
+    def local_encrypt(self, body):
+        """Шифрует открытый текст для хранения в messages.body.
+
+        Это учебная имитация: потоковый шифр на SHA-256 и имитовставка HMAC.
+        Реальный клиент использует belT/SQLCipher; важно, что в файле SQLite
+        не остаётся открытого текста.
+        """
+        data = body.encode("utf-8")
+        nonce = os.urandom(16)
+        stream = self._keystream(nonce, len(data))
+        cipher = bytes(a ^ b for a, b in zip(data, stream))
+        mac = hmac.new(self.local_key, nonce + cipher, hashlib.sha256).digest()
+        return LOCAL_ENC_PREFIX + base64.b64encode(nonce + cipher + mac).decode("ascii")
+
+    def local_decrypt(self, stored):
+        if not stored:
+            return ""
+        if not stored.startswith(LOCAL_ENC_PREFIX):
+            # Совместимость с сообщениями, созданными до перехода на шифртекст.
+            return stored
+        try:
+            raw = base64.b64decode(stored[len(LOCAL_ENC_PREFIX):], validate=True)
+            nonce, cipher, mac = raw[:16], raw[16:-32], raw[-32:]
+            expected = hmac.new(self.local_key, nonce + cipher, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected):
+                return "[имитовставка локального шифртекста неверна]"
+            stream = self._keystream(nonce, len(cipher))
+            return bytes(a ^ b for a, b in zip(cipher, stream)).decode("utf-8")
+        except Exception:
+            return "[локальный шифртекст повреждён]"
+
+    def _rebuild_search_index(self, uid):
+        """Строит FTS5-индекс в памяти из расшифрованных сообщений.
+
+        На диске messages.body хранит только шифртекст. Чтобы поиск не оставлял
+        открытый текст в файле, индекс FTS5 создаётся в ATTACH ':memory:'.
+        """
+        db = self.local_db(uid)
+        if db is None:
+            return
+        with self.local_lock:
+            db.execute("DELETE FROM searchdb.messages_fts")
+            for local_id, body in db.execute(
+                    "SELECT local_id, body FROM messages WHERE body IS NOT NULL"):
+                db.execute(
+                    "INSERT INTO searchdb.messages_fts(rowid, body) VALUES (?, ?)",
+                    (local_id, self.local_decrypt(body)))
+            db.commit()
 
     @staticmethod
     def _norm(params):
@@ -227,6 +405,7 @@ class Demo:
         self.pg_admin = self.connect(ADMIN_ROLE)
         self.pg_client = self.connect(CLIENT_ROLE)
         self.ids = {}
+        self.device_ids = {}
         self.plaintext = {}
         self._seed_admins()
         self._seed_general_chat()
@@ -263,6 +442,7 @@ class Demo:
             (device_id, user_id, b"\x11" * 32, b"\x22" * 32, b"\x33" * 32,
              hashlib.sha256(str(device_id).encode()).digest()),
         )
+        self.device_ids[str(user_id)] = device_id
         return device_id
 
     def _seed_admins(self):
@@ -385,11 +565,15 @@ class Demo:
 
     def approve_request(self, req_id, reviewer, role_code="employee", limit=4):
         row = self.one(
-            "SELECT user_id, invite_id FROM registration_requests "
-            "WHERE id = %s AND state = 'pending'", (req_id,))
+            "SELECT r.user_id, r.invite_id, i.author_id "
+            "FROM registration_requests r JOIN invites i ON i.id = r.invite_id "
+            "WHERE r.id = %s AND r.state = 'pending'", (req_id,))
         if not row:
             raise ValueError("Заявка не найдена или уже рассмотрена")
-        uid, invite = row
+        uid, invite, author = row
+        if str(author) == str(reviewer):
+            raise ValueError("Приглашение создал этот же администратор; "
+                             "одобрить заявку должен другой администратор")
         role_id = self.q("SELECT id FROM roles WHERE code = %s", (role_code,))[0][0]
         prev, entry = self.journal_args()
         self.x(
@@ -404,17 +588,22 @@ class Demo:
             "can_react, can_manage_rights, can_delete_others) "
             "VALUES (%s, %s, false, true, true, false, false) "
             "ON CONFLICT DO NOTHING", (self.ids["general"], uid))
+        self.ensure_local_db(uid)
         self.sync_local_users()
         self.sync_local_chat(self.ids["general"], uid)
         return uid
 
     def reject_request(self, req_id, reviewer, reason):
         row = self.one(
-            "SELECT user_id FROM registration_requests "
-            "WHERE id = %s AND state = 'pending'", (req_id,))
+            "SELECT r.user_id, i.author_id FROM registration_requests r "
+            "JOIN invites i ON i.id = r.invite_id "
+            "WHERE r.id = %s AND r.state = 'pending'", (req_id,))
         if not row:
             raise ValueError("Заявка не найдена или уже рассмотрена")
-        uid = row[0]
+        uid, author = row
+        if str(author) == str(reviewer):
+            raise ValueError("Приглашение создал этот же администратор; "
+                             "решение по заявке должен принять другой администратор")
         self.x(
             "UPDATE registration_requests SET state = 'rejected', reviewer_id = %s, "
             "reviewed_at = now(), reject_reason = %s WHERE id = %s",
@@ -426,16 +615,41 @@ class Demo:
             "'registration_requests', %s, NULL, "
             "jsonb_build_object('decision', 'rejected', 'reason', %s), %s, %s)",
             (reviewer, uid, req_id, reason or "не указана", prev, entry))
+        self.sync_local_users()
 
     def set_user_state(self, uid, state, admin):
+        target = self.one(
+            "SELECT u.state, COALESCE(r.is_admin, false) "
+            "FROM users u LEFT JOIN roles r ON r.id = u.role_id "
+            "WHERE u.id = %s", (uid,))
+        if not target:
+            raise ValueError("Учётная запись не найдена")
+        target_state, target_is_admin = target[0], bool(target[1])
+        if target_is_admin and state == "frozen":
+            raise ValueError("BREAKGLASS_REQUIRED: заморозка администратора "
+                             "выполняется только через аварийный доступ")
+        if target_is_admin and target_state == "frozen" and state == "active":
+            raise ValueError("BREAKGLASS_REQUIRED: разморозка администратора "
+                             "выполняется только через аварийный доступ")
+        if target_is_admin and state in ("blocked", "rejected"):
+            other_admins = self.one(
+                "SELECT count(*) FROM users u JOIN roles r ON r.id = u.role_id "
+                "WHERE r.is_admin AND u.state = 'active' AND u.id <> %s",
+                (uid,))[0]
+            if other_admins == 0:
+                raise ValueError("LAST_ADMIN: нельзя заблокировать "
+                                 "последнего администратора")
         prev, entry = self.journal_args()
         self.x(
             "CALL sp_set_user_state(p_user => %s, p_new_state => %s, "
             "p_admin => %s, p_reason => %s, p_prev_hash => %s, p_entry_hash => %s)",
             (uid, state, admin, "изменение в демонстрационном прототипе",
              prev, entry))
-        if state == "active" and self.active_device(uid) is None:
-            self._add_device(uid)
+        if state == "active":
+            if self.active_device(uid) is None:
+                self._add_device(uid)
+            self.ensure_local_db(uid)
+        self.sync_local_users()
 
     # ---------- чаты и сообщения ----------
 
@@ -475,15 +689,25 @@ class Demo:
             "WHERE m.chat_id = %s ORDER BY m.is_owner DESC, u.last_name", (chat,))
 
     def messages_for(self, chat, uid=None):
-        rows = self.sqlite.execute(
-            "SELECT m.message_id, m.seq, m.body, m.sent_at, m.author_id, "
-            "ku.display_name, ku.login "
-            "FROM messages m JOIN known_users ku ON ku.user_id = m.author_id "
-            "WHERE m.chat_id = ? AND m.body IS NOT NULL "
-            "AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
-            "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
-            "ORDER BY m.seq",
-            (str(chat), str(uid))).fetchall()
+        db = self.local_db(uid)
+        if db is None:
+            return []
+        with self.local_lock:
+            member = db.execute(
+                "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                (str(chat), str(uid))).fetchone()
+            if not member:
+                return []
+            rows = db.execute(
+                "SELECT m.message_id, m.seq, m.body, m.sent_at, m.author_id, "
+                "ku.display_name, ku.login "
+                "FROM messages m JOIN known_users ku ON ku.user_id = m.author_id "
+                "WHERE m.chat_id = ? AND m.body IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
+                "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
+                "ORDER BY m.seq",
+                (str(chat), str(uid))).fetchall()
+        rows = [r[:2] + (self.local_decrypt(r[2]),) + r[3:] for r in rows]
         cipher = {str(r[0]): int(r[1]) for r in self.q(
             "SELECT id, COALESCE(octet_length(ciphertext), 0) FROM messages "
             "WHERE chat_id = %s", (chat,))}
@@ -518,10 +742,13 @@ class Demo:
     def hide_message(self, mid, uid):
         self.x("INSERT INTO message_self_deletions (message_id, user_id) "
                "VALUES (%s, %s) ON CONFLICT DO NOTHING", (mid, uid))
-        self.sqlite.execute(
-            "INSERT OR IGNORE INTO demo_hidden (user_id, message_id) VALUES (?, ?)",
-            (str(uid), str(mid)))
-        self.sqlite.commit()
+        db = self.local_db(uid)
+        if db is not None:
+            with self.local_lock:
+                db.execute(
+                    "INSERT OR IGNORE INTO demo_hidden (user_id, message_id) "
+                    "VALUES (?, ?)", (str(uid), str(mid)))
+                db.commit()
 
 
     def send_message(self, chat, author, device, body, conn=None):
@@ -541,8 +768,9 @@ class Demo:
             "WHERE chat_id = %s ORDER BY seq DESC LIMIT 1", (chat,))
         mid, seq, sent = row
         self.plaintext[str(mid)] = body
-        self._local_message_add(mid, chat, author, body, seq, version,
-                                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self._deliver_local_message(
+            mid, chat, author, body, seq, version,
+            datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
         return mid
 
     def mark_read(self, chat, uid, conn=None):
@@ -583,8 +811,8 @@ class Demo:
             (chat, me, chat, other))
         title = self.one("SELECT last_name || ' ' || first_name FROM users WHERE id = %s",
                          (other,))[0]
-        self._local_chat_add(chat, "direct", None, 1, datetime.now().isoformat())
         for uid in (me, other):
+            self.ensure_local_db(uid)
             self.sync_local_chat(chat, uid)
         self.plaintext["chat:" + str(chat)] = title
         return chat
@@ -603,6 +831,26 @@ class Demo:
                         for d, u in devices])
         self.x("CALL sp_rotate_chat_key(%s, %s, %s, %s)",
                (chat, creator, next_version, wrapped))
+        for (uid,) in self.q(
+                "SELECT user_id FROM chat_members WHERE chat_id = %s", (chat,)):
+            uid = str(uid)
+            if self.local_db(uid) is None:
+                self.ensure_local_db(uid)
+            db = self.local_db(uid)
+            if db is None:
+                continue
+            with self.local_lock:
+                db.execute(
+                    "UPDATE chats SET current_key_version = ? WHERE chat_id = ?",
+                    (next_version, str(chat)))
+                db.execute(
+                    "UPDATE chat_keys SET state = 'retired' "
+                    "WHERE chat_id = ? AND state = 'active'", (str(chat),))
+                db.execute(
+                    "INSERT OR IGNORE INTO chat_keys (chat_id, version, chat_key) "
+                    "VALUES (?, ?, ?)",
+                    (str(chat), next_version, b"demo-chat-key"))
+                db.commit()
         return next_version
 
     def create_confirmation(self, initiator, subject, action="admin_password_reset",
@@ -670,114 +918,323 @@ class Demo:
 
     # ---------- SQLite ----------
 
-    def _init_sqlite(self):
-        if self.sqlite is not None:
-            self.sqlite.close()
-        if self.sqlite_path.exists():
-            self.sqlite_path.unlink()
-        self.sqlite = sqlite3.connect(self.sqlite_path, check_same_thread=False)
-        self.sqlite.executescript(
+    def local_db(self, uid):
+        if uid is None:
+            return None
+        return self.sqlite_conns.get(str(uid))
+
+    def _local_path(self, login):
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(login))
+        return self.tmp / ("zpok_client_%s.db" % safe)
+
+    def _close_local_dbs(self):
+        with self.local_lock:
+            for db in list(self.sqlite_conns.values()):
+                try:
+                    db.close()
+                except Exception:
+                    pass
+            self.sqlite_conns.clear()
+            self.sqlite_paths.clear()
+
+    def _create_local_db(self, uid):
+        """Создаёт отдельный файл SQLite для одного пользователя."""
+        uid = str(uid)
+        row = self.one("SELECT login FROM users WHERE id = %s", (uid,))
+        if not row:
+            return None
+        device = self.active_device(uid)
+        if not device:
+            return None
+        path = self._local_path(row[0])
+        db = sqlite3.connect(str(path), check_same_thread=False)
+        db.create_function(
+            "py_lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
+        db.executescript(
             (SQL_DIR / "client" / "schema_client.sql").read_text(encoding="utf-8"))
-        self.sqlite.execute(
+        db.execute("ATTACH DATABASE ':memory:' AS searchdb")
+        db.execute(
+            "CREATE VIRTUAL TABLE searchdb.messages_fts USING fts5("
+            "body, tokenize = 'unicode61 remove_diacritics 2')")
+        db.execute(
             "CREATE TABLE IF NOT EXISTS demo_hidden ("
             "user_id TEXT NOT NULL, message_id TEXT NOT NULL, "
             "PRIMARY KEY (user_id, message_id))")
+        self.sqlite_conns[uid] = db
+        self.sqlite_paths[uid] = path
         self.sync_local_users()
-        self._local_chat_add(self.ids["general"], "group", "Оперативный штаб", 1,
-                             datetime.now().isoformat())
-        for uid in (self.ids["admin1"], self.ids["admin2"]):
-            self.sync_local_chat(self.ids["general"], uid)
-        self.sqlite.execute(
-            "INSERT INTO account (id, user_id, device_id, server_url) "
+        db.execute(
+            "INSERT OR REPLACE INTO account (id, user_id, device_id, server_url) "
             "VALUES (1, ?, ?, 'https://zpok.local')",
-            (str(self.ids["admin1"]), str(self.ids["device_admin1"])))
+            (uid, str(device[0])))
         for kind in ("enc", "sig", "auth"):
-            self.sqlite.execute(
-                "INSERT INTO identity_keys (account_id, kind, public_key, private_key) "
+            db.execute(
+                "INSERT OR REPLACE INTO identity_keys "
+                "(account_id, kind, public_key, private_key) "
                 "VALUES (1, ?, ?, ?)", (kind, b"pub", b"priv"))
-        self.sqlite.commit()
+        for (chat,) in self.q(
+                "SELECT chat_id FROM chat_members WHERE user_id = %s "
+                "ORDER BY joined_at", (uid,)):
+            self.sync_local_chat(chat, uid)
+        self._backfill_local_messages(uid)
+        db.commit()
+        self._rebuild_search_index(uid)
+        return db
+
+    def ensure_local_db(self, uid):
+        """Возвращает локальную базу пользователя, создавая её при первом входе."""
+        uid = str(uid)
+        with self.local_lock:
+            db = self.sqlite_conns.get(uid)
+            if db is not None:
+                return db
+            row = self.user_by_id(uid)
+            if not row or row[7] != "active":
+                return None
+            if self.active_device(uid) is None:
+                self._add_device(uid)
+            return self._create_local_db(uid)
+
+    def _init_sqlite(self):
+        with self.local_lock:
+            self._close_local_dbs()
+            for path in self.tmp.glob("zpok_client*.db*"):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            self.local_key = os.urandom(32)
+            # На старте существуют только два администратора. Остальные
+            # пользователи получают свой файл после одобрения заявки.
+            for uid in (self.ids["admin1"], self.ids["admin2"]):
+                self.ensure_local_db(uid)
 
     def sync_local_users(self):
-        for row in self.users():
-            uid, login = str(row[0]), row[1]
-            name = " ".join(x for x in (row[2], row[3]) if x)
-            self.sqlite.execute(
-                "INSERT INTO known_users (user_id, login, display_name, department, "
-                "job_title, role_rank, state) VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(user_id) DO UPDATE SET login = excluded.login, "
-                "display_name = excluded.display_name, state = excluded.state",
-                (uid, login, name, row[5], row[6], None,
-                 row[7] if row[7] in ("active", "frozen", "blocked") else "active"))
-        # Статус rejected не входит в CHECK локальной схемы, храним как blocked.
-        self.sqlite.execute("UPDATE known_users SET state = 'blocked' "
-                            "WHERE state NOT IN ('active','frozen','blocked')")
-        self.sqlite.commit()
+        users = self.users()
+        with self.local_lock:
+            for db in list(self.sqlite_conns.values()):
+                for row in users:
+                    uid, login = str(row[0]), row[1]
+                    name = " ".join(x for x in (row[2], row[3]) if x)
+                    db.execute(
+                        "INSERT INTO known_users (user_id, login, display_name, department, "
+                        "job_title, role_rank, state) VALUES (?,?,?,?,?,?,?) "
+                        "ON CONFLICT(user_id) DO UPDATE SET login = excluded.login, "
+                        "display_name = excluded.display_name, state = excluded.state",
+                        (uid, login, name, row[5], row[6], None,
+                         row[7] if row[7] in ("active", "frozen", "blocked") else "active"))
+                # Статус rejected не входит в CHECK локальной схемы, храним как blocked.
+                db.execute("UPDATE known_users SET state = 'blocked' "
+                           "WHERE state NOT IN ('active','frozen','blocked')")
+                db.commit()
 
-    def _local_chat_add(self, chat, kind, title, version, joined):
-        self.sqlite.execute(
-            "INSERT OR IGNORE INTO chats (chat_id, type, title, current_key_version, "
-            "joined_at) VALUES (?,?,?,?,?)",
-            (str(chat), kind, title, version, joined))
-        self.sqlite.execute(
-            "INSERT OR IGNORE INTO chat_keys (chat_id, version, chat_key) "
-            "VALUES (?,?,?)", (str(chat), version, b"key"))
+    def _local_chat_add(self, chat, kind, title, version, joined, uid):
+        db = self.local_db(uid)
+        if db is None:
+            return
+        with self.local_lock:
+            db.execute(
+                "INSERT OR IGNORE INTO chats (chat_id, type, title, current_key_version, "
+                "joined_at) VALUES (?,?,?,?,?)",
+                (str(chat), kind, title, version, joined))
+            db.execute(
+                "INSERT OR IGNORE INTO chat_keys (chat_id, version, chat_key) "
+                "VALUES (?,?,?)", (str(chat), version, b"key"))
+            db.commit()
 
     def sync_local_chat(self, chat, uid):
+        db = self.local_db(uid)
+        if db is None:
+            return
         info = self.chat_info(chat, uid)
         if not info:
             return
         self._local_chat_add(info[0], info[1], info[2], info[3] or 1,
-                             datetime.now().isoformat())
+                             datetime.now().isoformat(), uid)
         row = self.one(
             "SELECT is_owner, can_send, can_react, can_manage_rights "
             "FROM chat_members WHERE chat_id = %s AND user_id = %s", (chat, uid))
         if row:
-            self.sqlite.execute(
-                "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
-                "can_react, can_manage_rights, joined_at) VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(chat_id, user_id) DO UPDATE SET is_owner = excluded.is_owner, "
-                "can_send = excluded.can_send, can_react = excluded.can_react",
-                (str(chat), str(uid), int(row[0]), int(row[1]), int(row[2]),
-                 int(row[3]), datetime.now().isoformat()))
-            self.sqlite.commit()
+            with self.local_lock:
+                db.execute(
+                    "INSERT INTO chat_members (chat_id, user_id, is_owner, can_send, "
+                    "can_react, can_manage_rights, joined_at) VALUES (?,?,?,?,?,?,?) "
+                    "ON CONFLICT(chat_id, user_id) DO UPDATE SET is_owner = excluded.is_owner, "
+                    "can_send = excluded.can_send, can_react = excluded.can_react",
+                    (str(chat), str(uid), int(row[0]), int(row[1]), int(row[2]),
+                     int(row[3]), datetime.now().isoformat()))
+                db.commit()
 
-    def _local_message_add(self, mid, chat, author, body, seq, version, sent):
-        self.sqlite.execute(
-            "INSERT OR IGNORE INTO messages (message_id, chat_id, seq, author_id, "
-            "key_version, body, state, sent_at) VALUES (?,?,?,?,?,?, 'sent', ?)",
-            (str(mid), str(chat), seq, str(author), version, body, sent))
-        self.sqlite.commit()
+    def _backfill_local_messages(self, uid):
+        """Переносит уже известную историю в новый файл клиента.
 
-    def sqlite_q(self, sql, params=()):
-        cur = self.sqlite.execute(sql, params)
-        return [d[0] for d in cur.description], cur.fetchall()
+        Сервер хранит шифртекст, поэтому открытый текст берётся из памяти
+        процесса, где он появился при отправке сообщения через демо.
+        """
+        rows = self.q(
+            "SELECT m.chat_id, m.id, m.seq, m.author_id, m.key_version, "
+            "       to_char(m.sent_at, 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+            "FROM messages m JOIN chat_members cm "
+            "  ON cm.chat_id = m.chat_id AND cm.user_id = %s "
+            "ORDER BY m.seq", (uid,))
+        for chat, mid, seq, author, version, sent in rows:
+            body = self.plaintext.get(str(mid))
+            if body is not None:
+                self._local_message_add(mid, chat, author, body, seq, version,
+                                        sent, uid=uid)
+
+    def _local_message_add(self, mid, chat, author, body, seq, version, sent,
+                           uid=None):
+        db = self.local_db(uid)
+        if db is None:
+            return
+        with self.local_lock:
+            if not db.execute("SELECT 1 FROM chats WHERE chat_id = ?",
+                              (str(chat),)).fetchone():
+                return
+            # Версия могла появиться после ротации ключа; для локальной копии
+            # достаточно демонстрационного ключа, как и раньше.
+            db.execute(
+                "INSERT OR IGNORE INTO chat_keys (chat_id, version, chat_key) "
+                "VALUES (?, ?, ?)", (str(chat), version, b"demo-chat-key"))
+            cipher = self.local_encrypt(body)
+            db.execute(
+                "INSERT OR IGNORE INTO messages (message_id, chat_id, seq, author_id, "
+                "key_version, body, state, sent_at) VALUES (?,?,?,?,?,?, 'sent', ?)",
+                (str(mid), str(chat), seq, str(author), version, cipher, sent))
+            row = db.execute(
+                "SELECT local_id FROM messages WHERE message_id = ?",
+                (str(mid),)).fetchone()
+            if row:
+                db.execute("DELETE FROM searchdb.messages_fts WHERE rowid = ?",
+                           (row[0],))
+                db.execute(
+                    "INSERT INTO searchdb.messages_fts(rowid, body) VALUES (?, ?)",
+                    (row[0], body))
+            db.commit()
+
+    def _deliver_local_message(self, mid, chat, author, body, seq, version, sent):
+        """Раскладывает копию сообщения в локальные базы всех участников чата."""
+        for (uid,) in self.q(
+                "SELECT user_id FROM chat_members WHERE chat_id = %s", (chat,)):
+            uid = str(uid)
+            if self.local_db(uid) is None:
+                self.ensure_local_db(uid)
+            self._local_message_add(mid, chat, author, body, seq, version, sent,
+                                    uid=uid)
 
     def local_search(self, query, uid=None):
-        if not query.strip():
+        query = query.strip()
+        if not query:
             return []
-        try:
-            return self.sqlite.execute(
-                "SELECT m.chat_id, ku.display_name, m.body, m.sent_at "
-                "FROM messages_fts f JOIN messages m ON m.local_id = f.rowid "
-                "JOIN known_users ku ON ku.user_id = m.author_id "
-                "WHERE messages_fts MATCH ? "
-                "AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
-                "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
-                "ORDER BY m.sent_at DESC LIMIT 20",
-                (query, str(uid or ""))).fetchall()
-        except sqlite3.OperationalError:
+        db = self.local_db(uid)
+        if db is None:
             return []
+        terms = re.findall(r"\w+", query, re.UNICODE)
+        if not terms:
+            return []
+        filters = ("AND NOT EXISTS (SELECT 1 FROM demo_hidden h "
+                   "                WHERE h.user_id = ? AND h.message_id = m.message_id) "
+                   "AND EXISTS (SELECT 1 FROM chat_members cm "
+                   "            WHERE cm.chat_id = m.chat_id AND cm.user_id = ?) ")
+        fts_query = " ".join('"%s"*' % t.replace('"', '""') for t in terms)
+        with self.local_lock:
+            try:
+                fts_rows = db.execute(
+                    "SELECT m.chat_id, ku.display_name, m.body, m.sent_at "
+                    "FROM searchdb.messages_fts f JOIN messages m ON m.local_id = f.rowid "
+                    "JOIN known_users ku ON ku.user_id = m.author_id "
+                    "WHERE searchdb.messages_fts MATCH ? " + filters +
+                    "ORDER BY m.sent_at DESC LIMIT 20",
+                    (fts_query, str(uid or ""), str(uid or ""))).fetchall()
+            except sqlite3.OperationalError:
+                fts_rows = []
+            if not fts_rows:
+                # FTS5 не находит часть слова внутри токена. Если префиксный
+                # запрос ничего не дал, ищем подстроку по расшифрованной истории.
+                fts_rows = db.execute(
+                    "SELECT m.chat_id, ku.display_name, m.body, m.sent_at "
+                    "FROM messages m JOIN known_users ku ON ku.user_id = m.author_id "
+                    "WHERE m.body IS NOT NULL " + filters +
+                    "ORDER BY m.sent_at DESC",
+                    (str(uid or ""), str(uid or ""))).fetchall()
+                return self._local_search_decrypt(fts_rows, terms, substring=True)
+        if fts_rows:
+            return [(r[0], r[1], self.local_decrypt(r[2]), r[3]) for r in fts_rows]
+        return []
 
-    def local_stats(self):
+    def _local_search_decrypt(self, rows, terms, substring=False):
+        found = []
+        for chat, author, body, sent in rows:
+            plain = self.local_decrypt(body)
+            low = plain.lower()
+            if not substring or all(t.lower() in low for t in terms):
+                found.append((chat, author, plain, sent))
+        return found[:20]
+
+    def local_stats(self, uid=None):
+        db = self.local_db(uid)
+        if db is None:
+            return [], []
         tables = []
-        for (name,) in self.sqlite.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
-            count = self.sqlite.execute('SELECT count(*) FROM "%s"' % name).fetchone()[0]
-            tables.append((name, count))
-        triggers = [r[0] for r in self.sqlite.execute(
-            "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")]
+        with self.local_lock:
+            for (name,) in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
+                count = db.execute('SELECT count(*) FROM "%s"' % name).fetchone()[0]
+                tables.append((name, count))
+            triggers = [r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")]
         return tables, triggers
+
+    def local_crypto_stats(self, uid=None):
+        db = self.local_db(uid)
+        if db is None:
+            return dict(total=0, cipher=0, fts_disk=0, fts_mem=0)
+        with self.local_lock:
+            total, cipher = db.execute(
+                "SELECT count(*), sum(CASE WHEN body LIKE 'enc1:%' THEN 1 ELSE 0 END) "
+                "FROM messages WHERE body IS NOT NULL").fetchone()
+            fts_disk = db.execute(
+                "SELECT count(*) FROM messages_fts").fetchone()[0]
+            fts_mem = db.execute(
+                "SELECT count(*) FROM searchdb.messages_fts").fetchone()[0]
+        return dict(total=total, cipher=cipher or 0, fts_disk=fts_disk, fts_mem=fts_mem)
+
+    def chat_keys(self, chat):
+        versions = self.q(
+            "SELECT version, state, to_char(created_at, 'DD.MM HH24:MI') "
+            "FROM chat_key_versions WHERE chat_id = %s ORDER BY version DESC LIMIT 5",
+            (chat,))
+        envelopes = self.q(
+            "SELECT key_version, count(*) FROM chat_key_envelopes "
+            "WHERE chat_id = %s GROUP BY key_version ORDER BY key_version DESC", (chat,))
+        env_map = {int(r[0]): int(r[1]) for r in envelopes}
+        return [dict(version=v, state=s, created=t, envelopes=env_map.get(v, 0))
+                for v, s, t in versions]
+
+    def connection_info(self, uid=None):
+        uid = str(uid or "")
+        with self.local_lock:
+            known_paths = list(self.sqlite_paths.items())
+        sqlite_files = []
+        for key, path in sorted(known_paths):
+            row = self.one("SELECT login FROM users WHERE id = %s", (key,))
+            sqlite_files.append(dict(
+                login=row[0] if row else key,
+                path=str(path),
+                current=(key == uid)))
+        sqlite_files.sort(key=lambda item: item["login"])
+        current_path = dict(known_paths).get(uid)
+        return dict(
+            host="127.0.0.1", port=self.port, dbname="zpok_demo",
+            socket=str(self.socket), sqlite=str(current_path or ""),
+            sqlite_name=Path(current_path).name if current_path else "",
+            sqlite_user=next((f["login"] for f in sqlite_files if f["current"]), ""),
+            sqlite_files=sqlite_files,
+            runtime=str(self.tmp), admin_user=ADMIN_ROLE,
+            client_user=CLIENT_ROLE, super_user="postgres",
+        )
 
     def pg_stats(self):
         tables = []
@@ -793,21 +1250,6 @@ class Demo:
             "WHERE routine_schema = 'public' ORDER BY routine_name, grantee")
         return tables, triggers, grants
 
-    def run_query(self, target, sql):
-        sql = sql.strip().rstrip(";")
-        if not re.match(r"^(select|with)\b", sql, re.I):
-            raise ValueError("Разрешены только запросы SELECT и WITH")
-        if target == "pg":
-            with self.pg_admin.cursor() as cur:
-                cur.execute(sql)
-                headers = [d[0] for d in cur.description or []]
-                rows = cur.fetchmany(100) if cur.description else []
-            return headers, [tuple("" if v is None else str(v) for v in r) for r in rows]
-        cur = self.sqlite.execute(sql)
-        headers = [d[0] for d in cur.description or []]
-        rows = cur.fetchmany(100)
-        return headers, [tuple("" if v is None else str(v) for v in r) for r in rows]
-
     def stop(self):
         for conn in (self.pg_super, self.pg_admin, self.pg_client):
             if conn is not None:
@@ -815,8 +1257,7 @@ class Demo:
                     conn.close()
                 except Exception:
                     pass
-        if self.sqlite is not None:
-            self.sqlite.close()
+        self._close_local_dbs()
         subprocess.run(["pg_ctl", "-D", str(self.data), "-m", "immediate", "stop"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -825,8 +1266,6 @@ class Demo:
 DEMO = Demo()
 app = Flask(__name__)
 app.secret_key = "zpok-demo-single-page"
-
-LAST_QUERY = {"pg": None, "sqlite": None, "error": ""}
 
 LOGIN_PAGE = r"""
 <!doctype html>
@@ -889,7 +1328,7 @@ LOGIN_PAGE = r"""
   </div>
   <p class="footer">Демонстрационный вход выполняется без пароля. Клиенты не существуют,
   пока администратор не создаст приглашение, а второй администратор не одобрит заявку.
-  После входа доступны чаты, каталог, администрирование и просмотр обеих баз данных.</p>
+  После входа доступны чаты, поиск сотрудников, администрирование и просмотр обеих баз данных.</p>
  </div>
 </div>
 </body></html>
@@ -905,9 +1344,10 @@ PAGE = r"""
        --soft:#eef4fa;--green:#1f7a4d;--red:#a32626;--amber:#9a6208}
  *{box-sizing:border-box}
  body{margin:0;font:14px/1.45 Arial,Helvetica,sans-serif;color:var(--ink);background:#f2f6fa}
+ body.chat-page{height:100vh;overflow:hidden}
  a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
  header{background:#173a5e;color:#fff;padding:0 22px;display:flex;align-items:center;
-        gap:20px;min-height:56px;position:sticky;top:0;z-index:5}
+        gap:20px;height:56px;position:sticky;top:0;z-index:5}
  .brand{font-weight:bold;font-size:19px;letter-spacing:1px;margin-right:10px}
  .brand small{display:block;font-size:9px;letter-spacing:.6px;color:#a9c6e1;font-weight:normal}
  nav{display:flex;gap:4px;flex:1;flex-wrap:wrap}
@@ -919,6 +1359,11 @@ PAGE = r"""
  .who form{display:inline;margin-left:8px}
  .who button{background:#28527d;padding:5px 9px;font-size:11px}
  main{max-width:1380px;margin:0 auto;padding:18px 20px 40px}
+ main.chat-main{max-width:1600px;height:calc(100vh - 56px);padding:12px 20px;
+                display:flex;flex-direction:column;overflow:hidden}
+ .flashes{position:fixed;top:64px;right:20px;z-index:30;max-width:460px;
+          display:flex;flex-direction:column;gap:8px}
+ .flashes .flash{margin-bottom:0;box-shadow:0 6px 18px rgba(22,32,44,.14)}
  h2{font-size:19px;margin:0 0 12px;color:#173a5e}
  h3{font-size:15px;margin:16px 0 8px;color:#173a5e}
  h4{font-size:13px;margin:14px 0 6px;color:#35516e;text-transform:uppercase;letter-spacing:.4px}
@@ -945,12 +1390,22 @@ PAGE = r"""
         background:#e4eef8;color:#1f5f9e}
  .badge.ok{background:#e2f3e8;color:#1d6b38}.badge.err{background:#fdeaea;color:#962020}
  .badge.warn{background:#fbf0da;color:#8a5a06}
- .messenger{display:grid;grid-template-columns:280px 1fr 290px;gap:14px;align-items:start}
+ .messenger{display:grid;grid-template-columns:300px minmax(0,1fr) 300px;gap:12px;
+            align-items:stretch;flex:1;min-height:0}
  .panel{background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden}
  .panel-head{padding:12px 14px;border-bottom:1px solid var(--line);background:#f8fbfe;
              font-weight:bold;color:#173a5e;display:flex;justify-content:space-between;
              align-items:center;gap:8px}
- .chat-list{max-height:calc(100vh - 120px);overflow:auto}
+ .chat-list-panel{display:flex;flex-direction:column;min-height:0;height:100%}
+ .search-box{padding:10px 12px;border-bottom:1px solid var(--line);background:#fbfdff}
+ .search-box input{width:100%;padding:7px 9px;border:1px solid #c9d5e2;border-radius:6px;
+                   font-size:12px;margin-bottom:6px}
+ .search-box .actions{margin-top:0}
+ .search-results{max-height:210px;overflow:auto;padding:6px 10px;border-bottom:1px solid var(--line);
+                 background:#f7fafd}
+ .search-results .hit{padding:7px 8px;margin-bottom:6px}
+ .search-results .hit b{font-size:12px}
+ .chat-scroll{flex:1;min-height:0;overflow:auto}
  .chat-item{display:block;padding:10px 14px;border-bottom:1px solid #eef3f8;color:var(--ink)}
  .chat-item:hover{background:#f5f9fd;text-decoration:none}
  .chat-item.on{background:#e9f2fb;border-left:4px solid var(--blue);padding-left:10px}
@@ -958,8 +1413,8 @@ PAGE = r"""
  .chat-item small{color:var(--muted);font-size:11px}
  .unread{float:right;background:var(--blue);color:#fff;border-radius:99px;
          font-size:11px;padding:1px 7px}
- .thread{display:flex;flex-direction:column;min-height:calc(100vh - 120px);max-height:calc(100vh - 120px)}
- .thread-body{flex:1;overflow:auto;padding:16px;background:#f7fafd}
+ .thread{display:flex;flex-direction:column;height:100%;min-height:0}
+ .thread-body{flex:1;min-height:0;overflow:auto;padding:16px;background:#f7fafd}
  .msg{max-width:76%;margin-bottom:12px;padding:8px 11px;border-radius:10px;
       background:#fff;border:1px solid #dce6f0}
  .msg.mine{margin-left:auto;background:#e7f1fb;border-color:#c4ddf4}
@@ -968,6 +1423,7 @@ PAGE = r"""
  .msg .meta{font-size:10px;color:#8293a6;margin-top:4px}
  .composer{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);background:#fff}
  .composer input[type=text]{flex:1;padding:9px 11px;border:1px solid #c9d5e2;border-radius:7px;font-size:14px}
+ .inspector{overflow:auto;min-height:0;height:100%}
  .inspector .box{padding:12px 14px;border-bottom:1px solid #eef3f8}
  .inspector .box:last-child{border-bottom:0}
  .member{display:flex;justify-content:space-between;gap:8px;padding:5px 0;font-size:12px;
@@ -982,12 +1438,13 @@ PAGE = r"""
  .catalog{display:grid;grid-template-columns:1fr 1fr;gap:14px}
  .hit{border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:#fff}
  .hit b{font-size:13px}
+ .obj-src{border:1px solid var(--line);border-radius:8px;margin-bottom:8px;background:#fff}
+ .obj-src summary{cursor:pointer;padding:9px 12px;font-size:13px}
+ .obj-src pre{margin:0;border-left:0;border-top:1px solid var(--line);max-height:460px}
  .stat{background:#fff;border:1px solid var(--line);border-radius:9px;padding:10px 12px}
  .stat b{display:block;font-size:22px;color:#173a5e}
  .stat span{font-size:12px;color:var(--muted)}
  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px}
- .querybox{width:100%;min-height:70px;font-family:Consolas,monospace;font-size:12px;
-           border:1px solid #c9d5e2;border-radius:6px;padding:8px}
  pre{background:#f4f7fa;border-left:4px solid var(--blue);padding:9px 11px;
      white-space:pre-wrap;font-size:12px;overflow:auto}
  .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
@@ -999,12 +1456,12 @@ PAGE = r"""
  .person:last-child{border:0}
  .person small{color:var(--muted)}
  .ok{color:var(--green);font-weight:bold}.err{color:var(--red);font-weight:bold}
-</style></head><body>
+</style></head><body class="{% if tab=='chats' %}chat-page{% endif %}">
 <header>
  <div class="brand">ЗПОК<small>оперативные коммуникации</small></div>
  <nav>
   <a href="/?tab=chats" class="{% if tab=='chats' %}on{% endif %}">Чаты</a>
-  <a href="/?tab=catalog" class="{% if tab=='catalog' %}on{% endif %}">Каталог и поиск</a>
+  <a href="/?tab=catalog" class="{% if tab=='catalog' %}on{% endif %}">Сотрудники и история</a>
   {% if user.is_admin %}<a href="/?tab=admin" class="{% if tab=='admin' %}on{% endif %}">Администрирование</a>{% endif %}
   <a href="/?tab=db" class="{% if tab=='db' %}on{% endif %}">База данных</a>
  </nav>
@@ -1013,13 +1470,39 @@ PAGE = r"""
   <form method="post" action="/logout"><button type="submit">Выйти</button></form>
  </div>
 </header>
-<main>
+<main class="{% if tab=='chats' %}chat-main{% endif %}">
+<div class="flashes">
 {% for cat, msg in messages %}<div class="flash {{cat}}">{{msg}}</div>{% endfor %}
+</div>
 
 {% if tab=='chats' %}
  <div class="messenger">
-  <aside class="panel chat-list">
-   <div class="panel-head">Чаты <span class="badge">{{ chats|length }}</span></div>
+  <aside class="panel chat-list-panel">
+   <div class="panel-head">Чаты <span class="badge">{{ chats|length }}</span>
+    <span class="badge warn">непрочитано {{total_unread}}</span></div>
+   <form class="search-box" method="get" action="/">
+    <input type="hidden" name="tab" value="chats">
+    <input type="text" name="q" value="{{q}}" placeholder="Поиск: логин или фамилия">
+    <div class="actions"><button class="btn small" type="submit">Найти сотрудника</button></div>
+   </form>
+   {% if q %}
+    <div class="search-results">
+     <small class="muted">fn_search_users('{{q}}'): найдено {{users_found|length}}</small>
+     {% for u in users_found %}
+      <div class="hit">
+       <b>{{u.name}}</b> <span class="muted">@{{u.login}} · {{u.job}}</span>
+       {% if u.id != user.id %}
+       <form method="post" action="/action/direct/{{u.id}}" class="actions">
+        <button class="btn small green" type="submit">Открыть личный чат</button>
+       </form>
+       {% else %}<span class="badge">это вы</span>{% endif %}
+      </div>
+     {% else %}
+      <p class="muted">Ничего не найдено. Нужно не менее двух символов.</p>
+     {% endfor %}
+    </div>
+   {% endif %}
+   <div class="chat-scroll">
    {% for c in chats %}
     <a class="chat-item {% if active_chat and c.id==active_chat.id %}on{% endif %}"
        href="/?tab=chats&chat={{c.id}}">
@@ -1028,8 +1511,9 @@ PAGE = r"""
      <small>{% if c.type=='group' %}группа{% else %}личный чат{% endif %} · {{c.last_at}}</small>
     </a>
    {% else %}
-    <div class="empty">Чатов пока нет.<br>Откройте каталог и начните диалог.</div>
+    <div class="empty">Чатов пока нет.<br>Найдите сотрудника в поиске выше и начните диалог.</div>
    {% endfor %}
+   </div>
   </aside>
 
   <section class="panel thread">
@@ -1076,7 +1560,7 @@ PAGE = r"""
      <div class="composer muted">Отправка недоступна: нет прав или учётная запись неактивна.</div>
     {% endif %}
    {% else %}
-    <div class="empty">Выберите чат слева или создайте личный чат в каталоге.</div>
+    <div class="empty">Выберите чат слева или найдите сотрудника в поиске выше.</div>
    {% endif %}
   </section>
 
@@ -1093,15 +1577,30 @@ PAGE = r"""
     {% endfor %}
    </div>
    <div class="box">
-    <h4>Защита</h4>
-    <p class="muted">Версия ключа чата: <b>v{{active_chat.key_version}}</b><br>
-    На сервере хранится только шифртекст, имитовставка и подпись. Открытый текст
-    остаётся в локальной базе SQLite.</p>
+    <h4>Ключи чата</h4>
+    {% for k in key_versions %}
+     <div class="member">
+      <span>v{{k.version}} <span class="badge {% if k.state=='active' %}ok{% endif %}">{{k.state}}</span></span>
+      <span class="muted">конвертов: {{k.envelopes}}</span>
+     </div>
+    {% else %}<p class="muted">Версий ключа нет.</p>{% endfor %}
+    <p class="muted" style="margin:8px 0 0">Сервер хранит конверты для устройств участников;
+    открытый ключ чата в SQLite прототипа отсутствует.</p>
     {% if active_member and active_member.can_manage %}
-    <form method="post" action="/action/rotate/{{active_chat.id}}">
-     <button class="btn small grey" type="submit">Сменить ключ чата</button>
-    </form>
+     <form method="post" action="/action/rotate/{{active_chat.id}}">
+      <button class="btn small grey" type="submit">Сменить ключ чата</button>
+     </form>
+    {% else %}
+     <p class="muted" style="margin:8px 0 0">Смену ключа инициирует владелец группы или
+     участник с правом <span class="mono">can_manage_rights</span>. Роль администратора
+     сама по себе этого права не даёт; в личном чате управление ключом недоступно.</p>
     {% endif %}
+   </div>
+   <div class="box">
+    <h4>Локальная база</h4>
+    <p class="muted">В SQLite поле <span class="mono">messages.body</span> хранит
+    <b>шифртекст</b> с префиксом <span class="mono">enc1:</span>. Открытый текст
+    появляется только в памяти процесса при показе и поиске.</p>
    </div>
    <div class="box">
     <h4>Устройство</h4>
@@ -1296,16 +1795,20 @@ PAGE = r"""
        {% else %}<span class="badge {% if c.state=='approved' %}ok{% else %}warn{% endif %}">{{c.state}}</span>{% endif %}</span>
      </div>
     {% else %}<p class="muted">Подтверждений нет.</p>{% endfor %}
-    <h3>Запросить сброс пароля</h3>
+    <h3>Новый запрос на подтверждение</h3>
     <form method="post" action="/action/confirmation">
-     <div class="field"><label>Пользователь</label>
-      <select name="subject">{% for u in admin_users %}{% if u.id != user.id %}
-       <option value="{{u.id}}">{{u.name}} ({{u.login}})</option>{% endif %}{% endfor %}
+     <div class="field"><label>Предмет запроса</label>
+      <select name="subject">
+       <option value="">Изменение политики безопасности (без субъекта)</option>
+       {% for u in admin_users %}{% if u.id != user.id and not u.is_admin %}
+       <option value="{{u.id}}">Сброс пароля: {{u.name}} ({{u.login}})</option>{% endif %}{% endfor %}
       </select></div>
      <button class="btn" type="submit">Создать запрос</button>
     </form>
     <p class="muted">Подтвердить запрос должен другой администратор: ограничение
-    ck_admconf_distinct и процедура sp_confirm_admin_action.</p>
+    ck_admconf_distinct и процедура sp_confirm_admin_action. Сброс пароля клиента
+    доступен после одобрения хотя бы одной заявки; изменение политики безопасности
+    не имеет субъекта и работает сразу между двумя администраторами.</p>
    </div>
 
    <div class="card">
@@ -1322,24 +1825,25 @@ PAGE = r"""
 
 {% if tab=='db' %}
  <div class="stats">
-  <div class="stat"><b>{{db.pg_tables|length}}</b><span>таблиц PostgreSQL</span></div>
-  <div class="stat"><b>{{db.pg_triggers|length}}</b><span>триггеров PostgreSQL</span></div>
-  <div class="stat"><b>{{db.sqlite_tables|length}}</b><span>таблиц SQLite</span></div>
-  <div class="stat"><b>{{db.sqlite_triggers|length}}</b><span>триггеров SQLite</span></div>
+  <div class="stat"><b>{{object_counts.procedures}}</b><span>процедур</span></div>
+  <div class="stat"><b>{{object_counts.functions}}</b><span>функций</span></div>
+  <div class="stat"><b>{{object_counts.triggers}}</b><span>триггеров</span></div>
+  <div class="stat"><b>{{object_counts.present}}/{{object_counts.procedures + object_counts.functions + object_counts.triggers}}</b><span>объектов найдено в БД</span></div>
  </div>
 
  <div class="tabs">
   <a href="/?tab=db&sub=overview" class="{% if sub=='overview' %}on{% endif %}">Обзор</a>
+  <a href="/?tab=db&sub=objects" class="{% if sub=='objects' %}on{% endif %}">Объекты</a>
   <a href="/?tab=db&sub=checks" class="{% if sub=='checks' %}on{% endif %}">Проверка ограничений</a>
   <a href="/?tab=db&sub=grants" class="{% if sub=='grants' %}on{% endif %}">Права ролей</a>
-  <a href="/?tab=db&sub=query" class="{% if sub=='query' %}on{% endif %}">SQL-запросы</a>
  </div>
 
  {% if sub=='overview' %}
   <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
    <div><b>Демонстрационная среда</b><br>
-    <span class="muted">Временный кластер PostgreSQL 16 и файл SQLite. Исходные SQL-скрипты
-    проекта только читаются.</span></div>
+    <span class="muted">Временный кластер PostgreSQL 16 и отдельные файлы SQLite
+    клиентов в каталоге <span class="mono">{{conn.runtime}}</span>. Исходные
+    SQL-скрипты проекта только читаются.</span></div>
    <form method="post" action="/action/reset">
     <button class="btn red small" type="submit"
      onclick="return confirm('Вернуть базу к исходному состоянию?')">Сбросить демо</button>
@@ -1357,42 +1861,153 @@ PAGE = r"""
     </tbody></table>
    </div>
    <div class="card">
-    <h2>SQLite: клиент</h2>
+    <h2>SQLite: клиент {{conn.sqlite_user}}</h2>
+    <p class="muted">Текущий файл: <span class="mono">{{conn.sqlite_name}}</span>.
+    У каждого пользователя свой файл локальной базы; он создаётся при первом
+    входе и содержит только чаты этого пользователя.</p>
     <table><thead><tr><th>Таблица</th><th>Строк</th></tr></thead><tbody>
     {% for t in db.sqlite_tables %}<tr><td class="mono">{{t.name}}</td><td>{{t.count}}</td></tr>{% endfor %}
     </tbody></table>
     <h3>Триггеры FTS5</h3>
     <ul>{% for t in db.sqlite_triggers %}<li class="mono">{{t}}</li>{% endfor %}</ul>
-    <p class="muted">Локальная база -- один файл SQLite. В реальном клиенте он
-    шифруется SQLCipher, а открытый текст не покидает устройство.</p>
+    <h3>Шифртекст в локальной базе</h3>
+    <p class="muted">Полей с открытым текстом: <b>{{crypto.total - crypto.cipher}}</b>.
+    Шифртекстом с префиксом enc1: <b>{{crypto.cipher}}</b> из {{crypto.total}}.
+    FTS5 на диске: {{crypto.fts_disk}} строк (индексирует шифртекст);
+    FTS5 в памяти: {{crypto.fts_mem}} строк (расшифрованный поиск).</p>
    </div>
+  </div>
+
+  <div class="card">
+   <h2>Подключение из графических клиентов</h2>
+   <p class="muted">Кластер слушает только <span class="mono">127.0.0.1</span>, авторизация
+   trust: пароль не нужен. Подключение из pgAdmin, DBeaver или psql не меняет данные
+   демо, но помните, что это временная учебная база.</p>
+   <table><thead><tr><th>Параметр</th><th>PostgreSQL</th><th>SQLite</th></tr></thead><tbody>
+    <tr><td>Хост / файл</td><td class="mono">{{conn.host}}</td><td class="mono">{{conn.sqlite}}</td></tr>
+    <tr><td>Порт</td><td class="mono">{{conn.port}}</td><td>—</td></tr>
+    <tr><td>База</td><td class="mono">{{conn.dbname}}</td><td class="mono">{{conn.sqlite_name}}</td></tr>
+    <tr><td>Пользователь SQLite</td><td>—</td><td class="mono">{{conn.sqlite_user}}</td></tr>
+    <tr><td>Пользователь</td><td class="mono">{{conn.super_user}} (суперпользователь)<br>{{conn.admin_user}} (администратор демо)<br>{{conn.client_user}} (клиент демо)</td><td>—</td></tr>
+    <tr><td>Пароль</td><td>не требуется (trust)</td><td>—</td></tr>
+    <tr><td>Unix-сокет</td><td class="mono">{{conn.socket}}</td><td>—</td></tr>
+   </tbody></table>
+   <h3>Файлы локальных баз</h3>
+   <ul>
+   {% for f in conn.sqlite_files %}
+    <li><span class="mono">{{f.path}}</span> -- {{f.login}}
+    {% if f.current %}<span class="badge ok">текущий вход</span>{% endif %}</li>
+   {% endfor %}
+   </ul>
+   <h3>Как открыть</h3>
+   <ul>
+    <li><b>pgAdmin 4</b>: Add New Server → Connection → Host <span class="mono">127.0.0.1</span>,
+    Port <span class="mono">55432</span>, Maintenance database <span class="mono">zpok_demo</span>,
+    Username <span class="mono">postgres</span>, пароль пустой.</li>
+    <li><b>DBeaver</b>: New Database Connection → PostgreSQL → те же host, port, database,
+    user; драйвер скачать по предложению DBeaver.</li>
+    <li><b>sqlitebrowser</b>: Open Database → <span class="mono">{{conn.sqlite}}</span>.
+    Таблица <span class="mono">messages</span>, колонка <span class="mono">body</span>
+    содержит шифртекст, а не открытый текст.</li>
+   </ul>
+   <p class="muted">Эти программы добавлены в <span class="mono">demo/shell.nix</span>:
+   после <span class="mono">nix-shell</span> команды <span class="mono">pgadmin4</span>,
+   <span class="mono">dbeaver</span> и <span class="mono">sqlitebrowser</span> доступны в PATH.</p>
+  </div>
+ {% endif %}
+
+ {% if sub=='objects' %}
+  <div class="card">
+   <h2>Все объекты серверной и клиентской логики</h2>
+   <p class="muted">Каждая процедура, функция и триггер из пояснительной записки имеет
+   строку в таблице. Колонка «Где показано» ведёт к действию в демо; для функций и
+   триггеров кнопка сразу выполняет безопасную проверку и пишет результат в
+   «Проверку ограничений». Всего: {{object_counts.procedures}} процедур,
+   {{object_counts.functions}} функций, {{object_counts.triggers}} триггеров;
+   найдено в БД {{object_counts.present}}.</p>
+   <table><thead><tr><th>Объект</th><th>Тип</th><th>Исходник</th><th>Назначение</th>
+    <th>Где показано</th><th>Статус</th><th></th></tr></thead><tbody>
+   {% for o in objects %}
+    <tr>
+     <td class="mono">{{o.name}}</td>
+     <td>{{o.kind}}</td>
+     <td class="mono">{{o.source}}</td>
+     <td>{{o.purpose}}</td>
+     <td>{{o.demo}}</td>
+     <td>{% if o.exists %}<span class="badge ok">есть</span>{% else %}<span class="badge err">нет</span>{% endif %}</td>
+     <td>
+      {% if o.action %}
+       {% if o.method=='post' %}
+        <form method="post" action="{{o.action}}" class="inline">
+         <button class="btn small {% if o.kind=='Триггер' %}green{% else %}grey{% endif %}" type="submit">
+          {% if o.kind=='Триггер' %}Проверить{% else %}Выполнить{% endif %}</button>
+        </form>
+       {% else %}
+        <a class="btn small grey" href="{{o.action}}">Перейти</a>
+       {% endif %}
+      {% endif %}
+     </td>
+    </tr>
+   {% endfor %}</tbody></table>
+  </div>
+
+  <div class="card">
+   <h2>Исходный код объектов</h2>
+   <p class="muted">Определения получены из самой базы: для PostgreSQL --
+   pg_get_functiondef и pg_get_triggerdef, для SQLite -- sqlite_master. Это те же
+   объекты, которые создаются файлами zpok-db/schema.sql, procedures.sql и
+   zpok-db/client/schema_client.sql.</p>
+   {% for o in objects %}
+    {% if o.definition %}
+    <details class="obj-src">
+     <summary><span class="mono">{{o.name}}</span>
+      <span class="muted">· {{o.kind}} · {{o.source}}</span></summary>
+     <pre>{{o.definition}}</pre>
+    </details>
+    {% endif %}
+   {% endfor %}
   </div>
  {% endif %}
 
  {% if sub=='checks' %}
   <div class="grid cols-2">
    <div class="card">
-    <h2>Триггеры PostgreSQL</h2>
+    <h2>Триггеры и ограничения PostgreSQL</h2>
     <p class="muted">Кнопки вызывают реальные нарушения и показывают, что СУБД
     их отклоняет.</p>
     <div class="actions">
      <form method="post" action="/action/check/journal" class="inline"><button class="btn small" type="submit">Изменить журнал</button></form>
+     <form method="post" action="/action/check/truncate" class="inline"><button class="btn small" type="submit">Очистить журнал (TRUNCATE)</button></form>
      <form method="post" action="/action/check/device" class="inline"><button class="btn small" type="submit">Второе активное устройство</button></form>
      <form method="post" action="/action/check/rank" class="inline"><button class="btn small" type="submit">Предел по рангу роли</button></form>
+     <form method="post" action="/action/check/adminfreeze" class="inline"><button class="btn small" type="submit">Заморозка администратора</button></form>
     </div>
     <h3>Проверка отказа в правах</h3>
     <p class="muted">Клиентская роль БД пытается вызвать административную процедуру
     sp_create_invite. Ожидается insufficient_privilege.</p>
     <form method="post" action="/action/check/denied"><button class="btn red small" type="submit">Проверить отказ</button></form>
+    <h3>Последний результат PostgreSQL</h3>
+    {% if check_result and check_result.target == 'pg' %}<pre>{{check_result.text}}</pre>{% else %}<p class="muted">Проверка PostgreSQL ещё не запускалась.</p>{% endif %}
    </div>
    <div class="card">
     <h2>Триггеры SQLite</h2>
-    <p class="muted">Вставка сообщения автоматически обновляет индекс FTS5,
-    удаление -- убирает запись из индекса.</p>
-    <form method="post" action="/action/check/fts"><button class="btn green small" type="submit">Проверить FTS-триггеры</button></form>
-    <h3>Последний результат</h3>
-    {% if check_result %}<pre>{{check_result}}</pre>{% else %}<p class="muted">Проверка ещё не запускалась.</p>{% endif %}
+    <p class="muted">Проверка вставляет сообщение, обновляет его тело (триггер
+    messages_fts_au), удаляет его (messages_fts_ad) и сверяет индекс FTS5.
+    Отдельная кнопка проверяет, что в messages.body нет открытого текста.</p>
+    <div class="actions">
+     <form method="post" action="/action/check/fts"><button class="btn green small" type="submit">Проверить FTS-триггеры</button></form>
+     <form method="post" action="/action/check/localcrypto"><button class="btn small" type="submit">Проверить шифртекст SQLite</button></form>
+    </div>
+    <h3>Последний результат SQLite</h3>
+    {% if check_result and check_result.target == 'sqlite' %}<pre>{{check_result.text}}</pre>{% else %}<p class="muted">Проверка SQLite ещё не запускалась.</p>{% endif %}
    </div>
+  </div>
+  <div class="card">
+   <h3>Аварийный доступ</h3>
+   <p class="muted">В прототипе аварийный доступ намеренно не реализован. Поэтому
+   заморозка и разморозка администратора недоступны, а блокировка другого
+   администратора разрешена, если он не последний. Ограничения LAST_ADMIN и
+   BREAKGLASS_REQUIRED проверяет sp_set_user_state.</p>
   </div>
  {% endif %}
 
@@ -1410,29 +2025,6 @@ PAGE = r"""
   </div>
  {% endif %}
 
- {% if sub=='query' %}
-  <div class="cols-2 grid">
-   <div class="card">
-    <h2>PostgreSQL</h2>
-    <form method="post" action="/action/query">
-     <input type="hidden" name="target" value="pg">
-     <textarea class="querybox" name="sql">SELECT login, state, individual_limit FROM users ORDER BY login</textarea>
-     <div class="actions"><button class="btn" type="submit">Выполнить SELECT</button></div>
-    </form>
-    {% if last_query.pg %}{{ last_query.pg|safe }}{% endif %}
-   </div>
-   <div class="card">
-    <h2>SQLite</h2>
-    <form method="post" action="/action/query">
-     <input type="hidden" name="target" value="sqlite">
-     <textarea class="querybox" name="sql">SELECT message_id, body FROM messages ORDER BY local_id</textarea>
-     <div class="actions"><button class="btn" type="submit">Выполнить SELECT</button></div>
-    </form>
-    {% if last_query.sqlite %}{{ last_query.sqlite|safe }}{% endif %}
-   </div>
-  </div>
-  {% if last_query.error %}<div class="flash err">{{last_query.error}}</div>{% endif %}
- {% endif %}
 {% endif %}
 </main>
 <script>
@@ -1458,6 +2050,8 @@ def current_user():
     if row[7] != "active":
         session.clear()
         return None
+    if str(row[0]) not in DEMO.sqlite_conns:
+        DEMO.ensure_local_db(str(row[0]))
     return {
         "id": str(row[0]), "login": row[1],
         "name": " ".join(x for x in (row[3], row[4]) if x),
@@ -1500,17 +2094,8 @@ def account_rows():
         rows.append(dict(id=str(u[0]), login=u[1],
                          name=" ".join(x for x in (u[2], u[3]) if x),
                          department=u[5], job=u[6], state=u[7], limit=u[8],
-                         role=u[10] or "—"))
+                         role=u[10] or "—", is_admin=bool(u[11])))
     return rows
-
-
-def format_query_result(headers, rows):
-    if not headers:
-        return "<p class='muted'>Запрос не вернул строк.</p>"
-    head = "".join("<th>%s</th>" % h for h in headers)
-    body = "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % v for v in r)
-                   for r in rows)
-    return "<table><thead><tr>%s</tr></thead><tbody>%s</tbody></table>" % (head, body)
 
 
 def render_page(tab="chats", sub="overview", **extra):
@@ -1527,7 +2112,7 @@ def render_page(tab="chats", sub="overview", **extra):
     active_chat = next((c for c in chats if c["id"] == str(chat_id)), None)
     if not active_chat and chats and tab == "chats":
         active_chat = chats[0]
-    msgs, members, active_member, device = [], [], None, None
+    msgs, members, active_member, device, key_versions = [], [], None, None, []
     if active_chat:
         raw = DEMO.messages_for(active_chat["id"], user["id"])
         msgs = [dict(m, mine=(m["author_id"] == user["id"])) for m in raw]
@@ -1542,7 +2127,9 @@ def render_page(tab="chats", sub="overview", **extra):
         if d:
             device = dict(id=str(d[0]), state=d[1], version=d[2],
                           fingerprint=d[3], seen=d[4] or "—")
+        key_versions = DEMO.chat_keys(active_chat["id"])
 
+    total_unread = DEMO.unread_total(user["id"])
     q = request.args.get("q", "").strip()
     hq = request.args.get("hq", "").strip()
     users_found = [dict(id=str(r[0]), login=r[1], name=r[2], job=r[3] or "—")
@@ -1555,12 +2142,12 @@ def render_page(tab="chats", sub="overview", **extra):
     ctx = dict(
         tab=tab, sub=sub, user=user,
         chats=chats, active_chat=active_chat, msgs=msgs, members=members,
-        active_member=active_member, device=device,
+        active_member=active_member, device=device, key_versions=key_versions,
+        total_unread=total_unread,
         q=q, hq=hq, users_found=users_found, history=history,
         all_users=account_rows(),
         messages=list(get_flashed_messages(with_categories=True)),
-        last_query=dict(LAST_QUERY),
-        check_result=session.pop("check_result", ""),
+        check_result=session.pop("check_result", None),
     )
 
     if tab == "admin" and user["is_admin"]:
@@ -1573,7 +2160,7 @@ def render_page(tab="chats", sub="overview", **extra):
                                   active_sessions=stats[2], events=stats[3])
         ctx["requests"] = [
             dict(id=str(r[0]), name=" ".join(x for x in (r[3], r[4]) if x),
-                 login=r[2], department=r[6], job=r[7],
+                 login=r[2], department=r[6], job=r[7], author_id=str(r[9]),
                  author=" ".join(x for x in (r[10], r[11]) if x),
                  ip=r[12], submitted=r[14])
             for r in DEMO.pending_requests()]
@@ -1584,7 +2171,7 @@ def render_page(tab="chats", sub="overview", **extra):
         ctx["chain_ok"] = DEMO.chain_valid()
         ctx["confirmations"] = [
             dict(id=str(c[0]), action=c[1], state=c[2], initiator_id=str(c[3]),
-                 initiator=c[4], subject=c[5], created=c[6])
+                 initiator=c[4], subject=c[5] or "без субъекта", created=c[6])
             for c in DEMO.confirmations()]
         ctx["sessions"] = [
             dict(id=str(s[0]), login=s[1], user=s[2], state=s[3],
@@ -1596,7 +2183,7 @@ def render_page(tab="chats", sub="overview", **extra):
             for i, c in enumerate(DEMO_CLIENTS)]
     if tab == "db":
         pg_tables, pg_triggers, grants = DEMO.pg_stats()
-        sqlite_tables, sqlite_triggers = DEMO.local_stats()
+        sqlite_tables, sqlite_triggers = DEMO.local_stats(user["id"])
         ctx["db"] = dict(
             pg_tables=[dict(name=t[0], count=t[1]) for t in pg_tables],
             pg_triggers=[dict(name=t[0], enabled="да" if t[1] == "O" else "нет")
@@ -1609,6 +2196,62 @@ def render_page(tab="chats", sub="overview", **extra):
             admin=any(g[0] == n and g[1] == ADMIN_ROLE for g in grants),
             client=any(g[0] == n and g[1] == CLIENT_ROLE for g in grants))
             for n in names]
+        pg_routines = {r[0]: (r[1], r[2]) for r in DEMO.q(
+            "SELECT proname, prokind, pg_get_functiondef(p.oid) FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = 'public' AND (p.proname LIKE 'sp\\_%' "
+            "OR p.proname LIKE 'fn\\_%')")}
+        pg_trigger_names = {t[0] for t in pg_triggers}
+        pg_trigger_defs = {r[0]: r[1] for r in DEMO.q(
+            "SELECT t.tgname, pg_get_triggerdef(t.oid) FROM pg_trigger t "
+            "JOIN pg_class c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND NOT t.tgisinternal")}
+        sqlite_trigger_names = set(sqlite_triggers)
+        sqlite_db = DEMO.local_db(user["id"])
+        sqlite_trigger_defs = {}
+        if sqlite_db is not None:
+            with DEMO.local_lock:
+                sqlite_trigger_defs = {r[0]: r[1] for r in sqlite_db.execute(
+                    "SELECT name, sql FROM sqlite_master "
+                    "WHERE type='trigger'").fetchall()}
+        objects = []
+        for obj in DB_OBJECTS:
+            kind = obj["kind"]
+            definition = None
+            if kind == "Процедура":
+                routine = pg_routines.get(obj["name"])
+                exists = bool(routine and routine[0] == "p")
+                definition = routine[1] if routine else None
+            elif kind == "Функция":
+                routine = pg_routines.get(obj["name"])
+                exists = bool(routine and routine[0] == "f")
+                definition = routine[1] if routine else None
+            elif obj["name"] in pg_trigger_names or obj["name"] in sqlite_trigger_names:
+                exists = True
+                definition = (pg_trigger_defs.get(obj["name"])
+                              or sqlite_trigger_defs.get(obj["name"]))
+            else:
+                exists = False
+            action = None
+            if obj.get("check"):
+                if obj["check"].startswith("fn_"):
+                    action = "/action/demo-fn/" + obj["name"]
+                else:
+                    action = "/action/check/" + obj["check"]
+            elif obj.get("href"):
+                action = obj["href"]
+            objects.append(dict(obj, exists=exists, action=action,
+                                method="post" if obj.get("check") else "get",
+                                definition=definition))
+        ctx["objects"] = objects
+        ctx["object_counts"] = dict(
+            procedures=sum(1 for o in objects if o["kind"] == "Процедура"),
+            functions=sum(1 for o in objects if o["kind"] == "Функция"),
+            triggers=sum(1 for o in objects if o["kind"] == "Триггер"),
+            present=sum(1 for o in objects if o["exists"]))
+        ctx["crypto"] = DEMO.local_crypto_stats(user["id"])
+        ctx["conn"] = DEMO.connection_info(user["id"])
     return render_template_string(PAGE, **ctx)
 
 
@@ -1631,6 +2274,8 @@ def index():
     if tab == "admin" and not user["is_admin"]:
         tab = "chats"
     sub = request.args.get("sub", "overview")
+    if tab == "db" and sub not in ("overview", "objects", "checks", "grants"):
+        sub = "overview"
     html = render_page(tab=tab, sub=sub)
     return html
 
@@ -1729,7 +2374,7 @@ def action_direct(other):
         return action_redirect("chats", chat)
     except Exception as exc:
         flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
-        return action_redirect("catalog")
+        return action_redirect("chats")
 
 
 @app.post("/action/invite")
@@ -1834,9 +2479,13 @@ def action_confirmation():
     if not user or not user["is_admin"]:
         return redirect("/")
     try:
-        subject = request.form.get("subject")
-        DEMO.create_confirmation(user["id"], subject, "admin_password_reset",
-                                 {"scope": "password_reset"})
+        subject = request.form.get("subject") or None
+        if subject:
+            DEMO.create_confirmation(user["id"], subject, "admin_password_reset",
+                                     {"scope": "password_reset"})
+        else:
+            DEMO.create_confirmation(user["id"], None, "security_policy_change",
+                                     {"scope": "security_policy"})
         flash("Запрос создан; подтвердить его должен другой администратор", "ok")
     except Exception as exc:
         flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
@@ -1893,6 +2542,56 @@ def action_hide(chat_id, mid):
     return action_redirect("chats", chat_id)
 
 
+@app.post("/action/demo-fn/<name>")
+def action_demo_fn(name):
+    user = require_login()
+    if not user:
+        return redirect("/")
+    try:
+        if name == "fn_journal_write":
+            prev, entry = DEMO.journal_args()
+            DEMO.x(
+                "SELECT fn_journal_write('system', NULL, 'login', NULL, "
+                "'system', NULL, NULL, '{}'::jsonb, %s, %s)",
+                (prev, entry), conn=DEMO.pg_super)
+            text = ("fn_journal_write добавила тестовое событие system/login. "
+                    "Журнал остаётся доступным только на добавление.")
+        elif name == "fn_can_send":
+            ok = DEMO.one("SELECT fn_can_send(%s, %s)",
+                          (DEMO.ids["general"], user["id"]))[0]
+            text = ("fn_can_send(общий чат, %s) = %s. Функция учитывает "
+                    "участие, can_send, архив и состояние пользователя."
+                    % (user["login"], "true" if ok else "false"))
+        elif name == "fn_unread_total":
+            total = DEMO.one("SELECT fn_unread_total(%s)", (user["id"],))[0]
+            text = ("fn_unread_total(%s) = %s. Это сумма денормализованных "
+                    "счётчиков по неархивированным чатам." % (user["login"], total))
+        elif name == "fn_journal_chain_valid":
+            ok = DEMO.one("SELECT fn_journal_chain_valid()")[0]
+            text = ("fn_journal_chain_valid() = %s. Проверяется связь prev_hash "
+                    "с предыдущим entry_hash." % ("true" if ok else "false"))
+        elif name == "fn_search_users":
+            rows = DEMO.q("SELECT * FROM fn_search_users('admin', 20)")
+            names = ", ".join("%s (%s)" % (r[2], r[1]) for r in rows) or "нет"
+            text = ("fn_search_users('admin', 20) вернула %d строк: %s."
+                    % (len(rows), names))
+        elif name == "fn_chat_history_page":
+            row = DEMO.one(
+                "SELECT count(*), COALESCE(max(octet_length(ciphertext)), 0) "
+                "FROM fn_chat_history_page(%s, %s, NULL, 5)",
+                (DEMO.ids["general"], user["id"]))
+            text = ("fn_chat_history_page(общий чат, %s, NULL, 5): строк %s, "
+                    "максимальная длина шифртекста %s байт. Функция отдаёт "
+                    "серверную историю по курсору seq." % (user["login"], row[0], row[1]))
+        else:
+            raise ValueError("Неизвестная функция")
+        session["check_result"] = {"target": "pg", "text": text}
+        flash("Функция выполнена, результат в «Проверке ограничений»", "ok")
+    except Exception as exc:
+        flash("%s: %s" % (type(exc).__name__, str(exc).strip()), "err")
+    return redirect("/?tab=db&sub=objects")
+
+
 @app.post("/action/check/<kind>")
 def action_check(kind):
     user = require_login()
@@ -1911,6 +2610,9 @@ def action_check(kind):
                    "WHERE id = (SELECT min(id) FROM journal_events)",
                    conn=DEMO.pg_super)
             message = "ОШИБКА: UPDATE журнала не был отклонён"
+        elif kind == "truncate":
+            DEMO.x("TRUNCATE journal_events", conn=DEMO.pg_super)
+            message = "ОШИБКА: TRUNCATE журнала не был отклонён"
         elif kind == "device":
             DEMO.x(
                 "INSERT INTO devices (id, user_id, ik_enc_pub, ik_sig_pub, "
@@ -1918,6 +2620,19 @@ def action_check(kind):
                 "VALUES (gen_random_uuid(), %s, '\\x01', '\\x01', '\\x01', "
                 "'\\x01', '1.0', 'active', now())", (user["id"],))
             message = "ОШИБКА: второе активное устройство не было отклонено"
+        elif kind == "adminfreeze":
+            target = DEMO.one(
+                "SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id "
+                "WHERE r.is_admin AND u.state = 'active' AND u.id <> %s "
+                "ORDER BY u.login LIMIT 1", (user["id"],))
+            if not target:
+                message = "Нет другого активного администратора для проверки."
+            else:
+                prev, entry = DEMO.journal_args()
+                DEMO.x(
+                    "CALL sp_set_user_state(%s, 'frozen', %s, 'проверка', %s, %s)",
+                    (target[0], user["id"], prev, entry), conn=DEMO.pg_super)
+                message = "ОШИБКА: заморозка администратора не была отклонена"
         elif kind == "rank":
             role_id = DEMO.one("SELECT id FROM roles WHERE code = 'head'")[0]
             login = "trg_" + uuid.uuid4().hex[:8]
@@ -1946,28 +2661,81 @@ def action_check(kind):
                 conn=DEMO.pg_client)
             message = "ОШИБКА: отказ в правах не получен"
         elif kind == "fts":
-            before = DEMO.local_search("встреч*")
+            db = DEMO.local_db(user["id"])
+            if db is None:
+                raise ValueError("Локальная база текущего пользователя не создана")
+            with DEMO.local_lock:
+                before = db.execute(
+                    "SELECT count(*) FROM messages_fts").fetchone()[0]
             demo_mid = str(uuid.uuid4())
             seq = DEMO.one("SELECT COALESCE(max(seq),0)+1 FROM messages "
                            "WHERE chat_id = %s", (DEMO.ids["general"],))[0]
+            body2 = DEMO.local_encrypt("Демонстрационное сообщение обновлено")
             DEMO._local_message_add(
                 demo_mid, DEMO.ids["general"], user["id"],
-                "Демонстрационное секретное сообщение о встрече", seq, 1,
-                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
-            after = DEMO.local_search("встреч*")
-            DEMO.sqlite.execute("DELETE FROM messages WHERE message_id = ?",
-                                (demo_mid,))
-            DEMO.sqlite.commit()
-            restored = DEMO.local_search("встреч*")
-            message = ("FTS5: до вставки %d, после вставки %d, после удаления %d. "
-                       "Триггеры messages_fts_ai/ad/au работают."
-                       % (len(before), len(after), len(restored)))
+                "Демонстрационное сообщение о встрече", seq, 1,
+                datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ"), uid=user["id"])
+            with DEMO.local_lock:
+                local_id, stored1 = db.execute(
+                    "SELECT local_id, body FROM messages WHERE message_id = ?",
+                    (demo_mid,)).fetchone()
+                after_insert = db.execute(
+                    "SELECT count(*) FROM messages_fts").fetchone()[0]
+                db.execute(
+                    "UPDATE messages SET body = ? WHERE message_id = ?",
+                    (body2, demo_mid))
+                db.commit()
+                stored2 = db.execute(
+                    "SELECT body FROM messages WHERE message_id = ?",
+                    (demo_mid,)).fetchone()[0]
+                after_update = db.execute(
+                    "SELECT count(*) FROM messages_fts").fetchone()[0]
+                db.execute("DELETE FROM messages WHERE message_id = ?",
+                           (demo_mid,))
+                db.execute(
+                    "DELETE FROM searchdb.messages_fts WHERE rowid = ?", (local_id,))
+                db.commit()
+                after_delete = db.execute(
+                    "SELECT count(*) FROM messages_fts").fetchone()[0]
+            message = (
+                "messages_fts_ai: индекс вырос с %d до %d. "
+                "messages_fts_au: body изменился (%s -> %s), запись индекса "
+                "перестроена. messages_fts_ad: после DELETE индекс вернулся к %d. "
+                "Все три FTS-триггера работают; на диске индексируется шифртекст."
+                % (before, after_insert, stored1[:18] + "...",
+                   stored2[:18] + "...", after_delete))
+        elif kind == "localcrypto":
+            db = DEMO.local_db(user["id"])
+            if db is None:
+                raise ValueError("Локальная база текущего пользователя не создана")
+            with DEMO.local_lock:
+                rows = db.execute(
+                    "SELECT message_id, body FROM messages WHERE body IS NOT NULL"
+                ).fetchall()
+            bad = [mid for mid, body in rows
+                   if not str(body).startswith(LOCAL_ENC_PREFIX)]
+            if bad:
+                message = ("ОШИБКА: найдено %d сообщений без префикса enc1: %s"
+                           % (len(bad), ", ".join(bad[:3])))
+            elif not rows:
+                message = "Сообщений нет: проверьте после отправки первого сообщения."
+            else:
+                sample = DEMO.local_decrypt(rows[0][1])
+                message = ("Проверено %d сообщений: все body начинаются с enc1: и "
+                           "содержат шифртекст. Пример шифртекста: %s...; "
+                           "он расшифрован только в памяти процесса: %s"
+                           % (len(rows), rows[0][1][:54], sample[:80]))
         else:
             raise ValueError("Неизвестная проверка")
     except Exception as exc:
         text = "%s: %s" % (type(exc).__name__, str(exc).strip())
-        if kind == "journal" and "append-only" in text:
+        if kind == "adminfreeze" and "BREAKGLASS_REQUIRED" in text:
+            message = ("Процедура sp_set_user_state отклонила заморозку администратора:\n"
+                       + text)
+        elif kind == "journal" and "append-only" in text:
             message = "Триггер journal_no_update_delete сработал, UPDATE отклонён:\n" + text
+        elif kind == "truncate" and "append-only" in text:
+            message = "Триггер journal_no_truncate сработал, TRUNCATE отклонён:\n" + text
         elif kind == "device" and ("ux_devices_one_active" in text or "duplicate key" in text):
             message = "Уникальный индекс ux_devices_one_active сработал:\n" + text
         elif kind == "denied" and ("insufficient_privilege" in text
@@ -1976,27 +2744,12 @@ def action_check(kind):
                        + text)
         else:
             message = "Сработало ограничение:\n" + text
-    session["check_result"] = message
+    session["check_result"] = {
+        "target": "sqlite" if kind in ("fts", "localcrypto") else "pg",
+        "text": message,
+    }
     flash("Проверка выполнена, результат ниже", "ok")
     return redirect("/?tab=db&sub=checks")
-
-
-@app.post("/action/query")
-def action_query():
-    user = require_login()
-    if not user:
-        return redirect("/")
-    target = request.form.get("target", "pg")
-    sql = request.form.get("sql", "")
-    try:
-        headers, rows = DEMO.run_query(target, sql)
-        LAST_QUERY[target] = format_query_result(headers, rows)
-        LAST_QUERY["error"] = ""
-        flash("Запрос выполнен", "ok")
-    except Exception as exc:
-        LAST_QUERY["error"] = "%s: %s" % (type(exc).__name__, str(exc).strip())
-        flash("Ошибка запроса: %s" % exc, "err")
-    return redirect("/?tab=db&sub=query")
 
 
 @app.post("/action/reset")

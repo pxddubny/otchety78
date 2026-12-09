@@ -8,6 +8,10 @@ pkgs.mkShell {
     python3
     python3Packages.psycopg2
     python3Packages.flask
+    # Графические клиенты для просмотра демонстрационных баз.
+    pgadmin4
+    dbeaver-bin
+    sqlitebrowser
   ];
 
   shellHook = ''
@@ -24,6 +28,10 @@ pkgs.mkShell {
         )
         sleep 2
         echo "Демо ЗПОК: http://127.0.0.1:8765  (лог: demo-server.log)"
+        echo "PostgreSQL для GUI: 127.0.0.1:55432, БД zpok_demo, пользователь postgres (trust)"
+        echo "SQLite для GUI: $DEMO_DIR/.runtime/zpok_client_<login>.db"
+        echo "  (файл текущего пользователя показан на вкладке «База данных → Обзор»)"
+        echo "Клиенты: pgadmin4 | dbeaver | sqlitebrowser"
       fi
     else
       echo "Запустите nix-shell из каталога demo/"

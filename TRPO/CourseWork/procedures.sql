@@ -204,10 +204,13 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_user_id  uuid;
     v_invite   uuid;
+    v_author   uuid;
     v_is_admin boolean;
 BEGIN
-    SELECT r.user_id, r.invite_id INTO v_user_id, v_invite
+    SELECT r.user_id, r.invite_id, i.author_id
+    INTO v_user_id, v_invite, v_author
     FROM registration_requests r
+    JOIN invites i ON i.id = r.invite_id
     WHERE r.id = p_request AND r.state = 'pending'
     FOR UPDATE;
 
@@ -217,6 +220,10 @@ BEGIN
     END IF;
     IF v_user_id = p_reviewer THEN
         RAISE EXCEPTION 'самоподтверждение заявки запрещено'
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF v_author = p_reviewer THEN
+        RAISE EXCEPTION 'приглашение создал этот же администратор; одобрить заявку должен другой администратор'
             USING ERRCODE = 'check_violation';
     END IF;
 
@@ -355,8 +362,11 @@ CREATE OR REPLACE PROCEDURE sp_set_user_state(
 )
 LANGUAGE plpgsql AS $$
 DECLARE
-    v_is_admin boolean;
-    v_end_reason session_end_reason;
+    v_is_admin        boolean;
+    v_target_is_admin boolean;
+    v_target_state    user_state;
+    v_other_admins    integer;
+    v_end_reason      session_end_reason;
 BEGIN
     SELECT r.is_admin INTO v_is_admin
     FROM users u JOIN roles r ON r.id = u.role_id
@@ -365,6 +375,36 @@ BEGIN
     IF NOT COALESCE(v_is_admin, false) OR p_admin = p_user THEN
         RAISE EXCEPTION 'изменять состояние может только другой администратор'
             USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    SELECT COALESCE(r.is_admin, false), u.state
+    INTO v_target_is_admin, v_target_state
+    FROM users u LEFT JOIN roles r ON r.id = u.role_id
+    WHERE u.id = p_user;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'пользователь % не найден', p_user
+            USING ERRCODE = 'no_data_found';
+    END IF;
+
+    IF v_target_is_admin THEN
+        IF p_new_state = 'frozen' THEN
+            RAISE EXCEPTION 'BREAKGLASS_REQUIRED: заморозка администратора выполняется только через аварийный доступ'
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+        IF v_target_state = 'frozen' AND p_new_state = 'active' THEN
+            RAISE EXCEPTION 'BREAKGLASS_REQUIRED: разморозка администратора выполняется только через аварийный доступ'
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+        IF p_new_state IN ('blocked', 'rejected') THEN
+            SELECT count(*) INTO v_other_admins
+            FROM users u JOIN roles r ON r.id = u.role_id
+            WHERE r.is_admin AND u.state = 'active' AND u.id <> p_user;
+            IF v_other_admins = 0 THEN
+                RAISE EXCEPTION 'LAST_ADMIN: нельзя заблокировать последнего администратора'
+                    USING ERRCODE = 'check_violation';
+            END IF;
+        END IF;
     END IF;
 
     v_end_reason := CASE p_new_state
@@ -463,6 +503,14 @@ BEGIN
     IF v_type IS NULL THEN
         RAISE EXCEPTION 'подтверждение не найдено или уже обработано'
             USING ERRCODE = 'no_data_found';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM admin_confirmations
+        WHERE id = p_confirmation
+          AND (initiator_id = p_confirmer OR subject_user_id = p_confirmer)
+    ) THEN
+        RAISE EXCEPTION 'инициатор, субъект и подтверждающий должны быть разными лицами'
+            USING ERRCODE = 'check_violation';
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id
