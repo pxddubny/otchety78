@@ -1,0 +1,41 @@
+@startuml
+skinparam monochrome true
+class User {
+  +id: uuid
+  +login: text
+  +roleId: smallint
+  +state: user_state
+  +individualLimit: integer
+  --
+  +canSend(chat): boolean
+}
+class Device {
+  +id: uuid
+  +userId: uuid
+  +state: device_state
+  +keyFingerprint: bytea
+}
+class Session {
+  +id: uuid
+  +userId: uuid
+  +deviceId: uuid
+  +tokenHash: bytea
+}
+class Chat {
+  +id: uuid
+  +type: chat_type
+  +currentKeyVersion: integer
+}
+class Message {
+  +id: uuid
+  +chatId: uuid
+  +ciphertext: bytea
+  +signature: bytea
+}
+User "1" -- "0..*" Device
+User "1" -- "0..*" Session
+Device "1" -- "0..*" Session
+User "1" -- "0..*" Chat
+Chat "1" -- "0..*" Message
+User "1" -- "0..*" Message : author
+@enduml

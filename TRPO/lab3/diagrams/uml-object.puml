@@ -1,0 +1,24 @@
+@startuml
+skinparam monochrome true
+object "user : User" as u {
+  id = 7f3a...
+  login = podderegin
+  state = active
+}
+object "device : Device" as d {
+  id = 1c02...
+  state = active
+}
+object "chat : Chat" as c {
+  id = 9b11...
+  type = group
+}
+object "message : Message" as m {
+  id = 4de8...
+  state = delivered
+}
+u -- d
+u -- c
+c -- m
+u -- m : author
+@enduml

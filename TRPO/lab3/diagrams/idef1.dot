@@ -1,0 +1,21 @@
+digraph IDEF1 {
+  rankdir=LR; bgcolor=white; nodesep=0.5; ranksep=1.0;
+  node [shape=record, fontname="DejaVu Sans", fontsize=10];
+  edge [fontname="DejaVu Sans", fontsize=8, color="#333333"];
+  label="IDEF1: информационная модель (сущности, атрибуты, ключи)"; labelloc=t; fontsize=14;
+  users [label="{users|id (PK)\nlogin\nrole_id (FK)\nstate}"];
+  roles [label="{roles|id (PK)\ncode (AK)\nrank}"];
+  devices [label="{devices|id (PK)\nuser_id (FK)\nstate}"];
+  sessions [label="{sessions|id (PK)\nuser_id (FK)\ndevice_id (FK)}"];
+  chats [label="{chats|id (PK)\ntype\ncreated_by (FK)}"];
+  members [label="{chat_members|chat_id (PK,FK)\nuser_id (PK,FK)\nis_owner}"];
+  messages [label="{messages|id (PK)\nchat_id (FK)\nauthor_id (FK)}"];
+  roles -> users [label="1:N"];
+  users -> devices [label="1:N"];
+  users -> sessions [label="1:N"];
+  devices -> sessions [label="1:N"];
+  users -> members [label="1:N"];
+  chats -> members [label="1:N"];
+  chats -> messages [label="1:N"];
+  users -> messages [label="1:N"];
+}

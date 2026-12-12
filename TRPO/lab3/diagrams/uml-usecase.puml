@@ -1,0 +1,26 @@
+@startuml
+left to right direction
+skinparam monochrome true
+actor "Сотрудник" as E1
+actor "Администратор" as E2
+actor "Держатель аварийного доступа" as E3
+rectangle "Защищённая платформа оперативных коммуникаций" {
+  usecase "Зарегистрироваться" as UC1
+  usecase "Войти в систему" as UC2
+  usecase "Отправить сообщение" as UC3
+  usecase "Управлять чатами" as UC4
+  usecase "Администрировать" as UC5
+  usecase "Вести журнал действий" as UC6
+  usecase "Выполнить аварийный доступ" as UC7
+}
+E1 --> UC1
+E1 --> UC2
+E1 --> UC3
+E1 --> UC4
+E2 --> UC5
+E3 --> UC7
+UC3 ..> UC2 : include
+UC5 ..> UC6 : include
+UC7 ..> UC6 : include
+UC5 ..> UC4 : extend
+@enduml

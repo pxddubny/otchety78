@@ -1,0 +1,19 @@
+@startuml
+skinparam monochrome true
+object "Сотрудник" as emp
+object "Клиент" as cli
+object "API" as api
+object "БД" as db
+object "WebSocket" as ws
+emp - cli
+cli - api
+api - db
+api - ws
+emp ..> cli : 1: ввести текст
+cli ..> api : 2: POST /messages
+api ..> db : 3: проверить права
+db ..> api : 4: результат
+api ..> db : 5: INSERT message
+api ..> ws : 6: событие
+ws ..> cli : 7: доставка
+@enduml

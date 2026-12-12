@@ -1,0 +1,23 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: фрагмент P2 -- 2  Шифрование, подпись и проверка (belT, СТБ)"; labelloc=t; fontsize=15;
+  { rank=same;
+  }
+  { rank=same;
+    P3 [label=<3  Отправка и приём<BR/>сообщений>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P2 [label=<2  Шифрование, подпись<BR/>и проверка (belT, СТБ)>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P4 [label=<4  Синхронизация<BR/>с сервером>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P5 [label=<5  Управление чатами<BR/>и участниками>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    L2 [label=<L2 – Ключи личности<BR/>и ключи чатов>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  P3 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>открытый текст,<BR/>вложение</TD></TR></TABLE>>];
+  P2 -> P3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст, имитовставка,<BR/>подпись; результат проверки</TD></TR></TABLE>>];
+  L2 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключи чатов<BR/>и личности</TD></TR></TABLE>>, dir=both];
+  P4 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст, конверты<BR/>ключа чата</TD></TR></TABLE>>];
+  P5 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключ нового чата,<BR/>открытые ключи участников</TD></TR></TABLE>>];
+  P2 -> P5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>конверты ключа чата<BR/>(по одному на участника)</TD></TR></TABLE>>];
+}

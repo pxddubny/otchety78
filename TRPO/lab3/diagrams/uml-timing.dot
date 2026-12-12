@@ -1,0 +1,14 @@
+digraph Timing {
+  rankdir=LR; bgcolor=white; nodesep=0.2; ranksep=0.8;
+  node [shape=plaintext, fontname="DejaVu Sans", fontsize=10];
+  edge [fontname="DejaVu Sans", fontsize=9, arrowhead=vee, color="#333333"];
+  label="Timing Diagram: состояние сессии во времени"; labelloc=t; fontsize=14;
+  { rank=same; t0 [label="0"]; t5 [label="5"]; t8 [label="8"]; t12 [label="12"]; t15 [label="15"]; }
+  t0 -> t5 -> t8 -> t12 -> t15 [style=dotted, arrowhead=none];
+  { rank=same; a1 [label="active", shape=box, style=filled, fillcolor="#D5F5E3"];
+    a2 [label="idle", shape=box, style=filled, fillcolor="#FCF3CF"];
+    a3 [label="active", shape=box, style=filled, fillcolor="#D5F5E3"];
+    a4 [label="ended", shape=box, style=filled, fillcolor="#FADBD8"]; }
+  a1 -> a2 -> a3 -> a4 [style=invis];
+  t0 -> a1 [style=invis]; t5 -> a2 [style=invis]; t8 -> a3 [style=invis]; t12 -> a4 [style=invis];
+}

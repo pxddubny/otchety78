@@ -1,0 +1,16 @@
+digraph IDEF3 {
+  rankdir=LR; bgcolor=white; nodesep=0.6; ranksep=1.0;
+  node [shape=box, style=filled, fillcolor="#FEF9E7", fontname="DejaVu Sans", fontsize=10];
+  edge [fontname="DejaVu Sans", fontsize=8];
+  label="IDEF3: последовательность процессов (UOB) и логические связки"; labelloc=t; fontsize=14;
+  U1 [label="UOB 1\nПриём запроса"];
+  U2 [label="UOB 2\nПроверка прав"];
+  U3 [label="UOB 3\nСохранение сообщения"];
+  U4 [label="UOB 4\nДоставка уведомления"];
+  J1 [label="J1 &", shape=diamond, fillcolor="#FADBD8"];
+  U1 -> J1;
+  J1 -> U2 [label="ветка 1"];
+  J1 -> U3 [label="ветка 2"];
+  U2 -> U4 [label="关联的 previous"];
+  U3 -> U4;
+}

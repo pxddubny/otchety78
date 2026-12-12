@@ -1,0 +1,26 @@
+digraph IDEF0 {
+  rankdir=LR; bgcolor=white; splines=ortho; nodesep=0.6; ranksep=1.2;
+  node [shape=box, style=filled, fillcolor="#EAF2F8", fontname="DejaVu Sans", fontsize=11];
+  edge [fontname="DejaVu Sans", fontsize=9, color="#333333"];
+  label="IDEF0: функциональная модель серверной части ЗПОК\nI - вход, O - выход, C - управление, M - механизм";
+  labelloc=t; fontsize=14;
+  A0 [label="A0\nОбработка\nзапросов ЗПОК"];
+  A1 [label="A1\nАутентификация\nи авторизация"];
+  A2 [label="A2\nОбмен\nсообщениями"];
+  A3 [label="A3\nУправление\nчатами"];
+  A4 [label="A4\nЖурналирование"];
+  E1 [label="Запросы\nклиента", shape=plaintext, fillcolor=white];
+  E2 [label="Политика\nбезопасности", shape=plaintext, fillcolor=white];
+  E3 [label="PostgreSQL,\nWebSocket", shape=plaintext, fillcolor=white];
+  E4 [label="Ответы,\nуведомления", shape=plaintext, fillcolor=white];
+  E1 -> A0 [label="I: запрос"];
+  E2 -> A0 [label="C: политика", style=dashed];
+  A0 -> E4 [label="O: ответ"];
+  A0 -> A1 [label="I"];
+  A0 -> A2 [label="I"];
+  A0 -> A3 [label="I"];
+  A1 -> A4 [label="C: событие", style=dashed];
+  A2 -> A4 [label="C: событие", style=dashed];
+  A3 -> A4 [label="C: событие", style=dashed];
+  A4 -> E3 [label="M: журнал", style=dotted];
+}

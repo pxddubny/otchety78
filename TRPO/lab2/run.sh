@@ -15,5 +15,6 @@ fi
 
 docker exec "$DB" psql -U postgres -q -c 'DROP DATABASE IF EXISTS zpok' -c 'CREATE DATABASE zpok'
 docker exec -i "$DB" psql -U postgres -d zpok -v ON_ERROR_STOP=1 -q -f - < schema.sql
+docker exec -i "$DB" psql -U postgres -d zpok -v ON_ERROR_STOP=1 -q -f - < procedures.sql
 docker exec -i "$DB" psql -U postgres -d zpok -v ON_ERROR_STOP=1 -f - < seed.sql
 docker exec -i "$DB" psql -U postgres -d zpok -v ON_ERROR_STOP=1 -f - < tests.sql

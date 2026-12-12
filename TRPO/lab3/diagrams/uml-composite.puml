@@ -1,0 +1,19 @@
+@startuml
+skinparam monochrome true
+class Chat {
+  +id: uuid
+  +type: chat_type
+  --
+  +currentKeyVersion(): integer
+}
+class ChatMembers
+class ChatKey
+class MessageList
+Chat *-- ChatMembers : участники
+Chat *-- ChatKey : версия ключа
+Chat *-- MessageList : история
+interface "PortSend" as ps
+interface "PortKey" as pk
+Chat -- ps
+Chat -- pk
+@enduml

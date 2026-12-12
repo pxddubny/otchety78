@@ -1,0 +1,7 @@
+@starttimingdiagram
+title Статусы сессии: активна -> приостановлена -> завершена
+0 -> 5 : active
+5 -> 8 : idle
+8 -> 12 : active
+12 -> 15 : ended
+@end

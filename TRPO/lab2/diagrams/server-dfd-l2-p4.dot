@@ -1,0 +1,29 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: фрагмент P4 -- 4  Уведомления"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Сотрудник<BR/>(клиент Wails)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E2 [label=<Администратор<BR/>(панель)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P1 [label=<1  Аутентификация<BR/>и авторизация>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P4 [label=<4  Уведомления>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P2 [label=<2  Обмен<BR/>сообщениями>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P3 [label=<3  Управление<BR/>чатами>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P5 [label=<5  Защита информации<BR/>и журналирование>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P6 [label=<6  Администрирование>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    D7 [label=<D7 – Уведомления>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  P1 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>сведения о новой заявке</TD></TR></TABLE>>];
+  P2 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>сведения о новом сообщении</TD></TR></TABLE>>];
+  P3 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>сведения о создании чата</TD></TR></TABLE>>];
+  P4 -> D7 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>уведомление</TD></TR></TABLE>>];
+  P4 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>событие WebSocket,<BR/>системное уведомление</TD></TR></TABLE>>];
+  P4 -> E2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>уведомление о новой заявке</TD></TR></TABLE>>];
+  P5 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>уведомление о<BR/>смене ключа</TD></TR></TABLE>>];
+  P6 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>решение по заявке</TD></TR></TABLE>>];
+}

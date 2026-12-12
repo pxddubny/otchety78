@@ -1,0 +1,24 @@
+@startuml
+skinparam monochrome true
+package "Клиент" {
+  class "ClientApp"
+  class "CryptoService"
+}
+package "Предметная область" {
+  class "User"
+  class "Chat"
+  class "Message"
+}
+package "Сервер" {
+  class "ApiHandler"
+  class "NotificationService"
+}
+package "Данные" {
+  class "PostgresRepo"
+  class "SqliteRepo"
+}
+"Клиент" ..> "Предметная область"
+"Клиент" ..> "Данные"
+"Сервер" ..> "Предметная область"
+"Сервер" ..> "Данные"
+@enduml

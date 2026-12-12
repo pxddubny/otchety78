@@ -1,0 +1,23 @@
+digraph IDEF5 {
+  rankdir=TB; bgcolor=white; nodesep=0.5; ranksep=0.9;
+  node [shape=ellipse, style=filled, fillcolor="#E8F8F5", fontname="DejaVu Sans", fontsize=10];
+  edge [fontname="DejaVu Sans", fontsize=8];
+  label="IDEF5: онтология предметной области"; labelloc=t; fontsize=14;
+  Object [label="Объект"];
+  Subject [label="Субъект"];
+  User [label="Пользователь"];
+  Employee [label="Сотрудник"];
+  Admin [label="Администратор"];
+  Chat [label="Чат"];
+  Direct [label="Личный чат"];
+  Group [label="Групповой чат"];
+  Message [label="Сообщение"];
+  Object -> Subject [label="participates_in"];
+  Subject -> User [label="is_a"];
+  User -> Employee [label="is_a"];
+  User -> Admin [label="is_a"];
+  Chat -> Direct [label="is_a"];
+  Chat -> Group [label="is_a"];
+  User -> Message [label="authors"];
+  Chat -> Message [label="contains"];
+}

@@ -1,0 +1,23 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: фрагмент P8 -- 8  Уведомления"; labelloc=t; fontsize=15;
+  { rank=same;
+    E3 [label=<Операционная система<BR/>(защищённое хранилище,<BR/>системные уведомления)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E1 [label=<Пользователь<BR/>(сотрудник)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P3 [label=<3  Отправка и приём<BR/>сообщений>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P8 [label=<8  Уведомления>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P7 [label=<7  Контроль ключей<BR/>корреспондентов>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    L8 [label=<L8 – Локальные<BR/>уведомления>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  P3 -> P8 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>новое сообщение</TD></TR></TABLE>>];
+  P7 -> P8 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключ изменился</TD></TR></TABLE>>];
+  P8 -> L8 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>уведомление</TD></TR></TABLE>>];
+  P8 -> E3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>системное<BR/>уведомление</TD></TR></TABLE>>];
+  P8 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>счётчики<BR/>непрочитанного</TD></TR></TABLE>>];
+}

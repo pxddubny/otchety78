@@ -1,0 +1,20 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD контекстная диаграмма: client часть ЗПОК"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Пользователь<BR/>(сотрудник)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E2 [label=<Сервер ЗПОК<BR/>(REST API, WebSocket)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E3 [label=<Операционная система<BR/>(защищённое хранилище,<BR/>системные уведомления)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P0 [label=<Клиент ЗПОК>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  E1 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>логин, пароль, фраза восстановления; текст, вложение; поиск пользователя, создать чат, состав, права; поисковый запрос</TD></TR></TABLE>>];
+  P0 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>результат входа; история, статусы; найденные пользователи; результаты поиска; предупреждение: ключ изменился; счётчики непрочитанного</TD></TR></TABLE>>];
+  E2 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>токен сессии, резервный набор ключей; события WebSocket, шифртекст, конверты</TD></TR></TABLE>>];
+  P0 -> E2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>вход, подпись запроса, открытые ключи, заявка; REST: отправка, история, управление чатами, конверты</TD></TR></TABLE>>];
+  E3 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключ локальной БД</TD></TR></TABLE>>];
+  P0 -> E3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>токен сессии (в хранилище ОС); системное уведомление</TD></TR></TABLE>>];
+}

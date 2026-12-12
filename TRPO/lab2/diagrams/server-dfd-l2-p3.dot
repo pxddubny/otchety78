@@ -1,0 +1,27 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: фрагмент P3 -- 3  Управление чатами"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Сотрудник<BR/>(клиент Wails)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P3 [label=<3  Управление<BR/>чатами>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P4 [label=<4  Уведомления>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P5 [label=<5  Защита информации<BR/>и журналирование>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    D1 [label=<D1 – Пользователи, роли,<BR/>белый список IP, политика>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    D4 [label=<D4 – Чаты, участники>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    D5 [label=<D5 – Версии ключей чата<BR/>и конверты>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  E1 -> P3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>создание чата, состав,<BR/>права участников</TD></TR></TABLE>>];
+  E1 -> P3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>поиск пользователя<BR/>(логин или ФИО)</TD></TR></TABLE>>];
+  P3 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>найденные пользователи,<BR/>признак «можно написать»</TD></TR></TABLE>>];
+  P3 -> D1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>поиск пользователей,<BR/>проверка ранга и предела</TD></TR></TABLE>>];
+  P3 -> D4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>чат, участники, права</TD></TR></TABLE>>];
+  P3 -> D5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>новая версия ключа,<BR/>конверты</TD></TR></TABLE>>];
+  P3 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>сведения о создании чата</TD></TR></TABLE>>];
+  P3 -> P5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>событие чата</TD></TR></TABLE>>];
+}

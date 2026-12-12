@@ -1,0 +1,18 @@
+@startuml
+skinparam monochrome true
+node "Рабочее место сотрудника" {
+  artifact "ЗПОК-клиент.exe"
+  database "SQLite (SQLCipher, FTS5)"
+}
+node "Сервер предприятия" {
+  node "Docker host" {
+    artifact "API-контейнер"
+    database "PostgreSQL 16"
+  }
+  artifact "Файловое хранилище"
+}
+"ЗПОК-клиент.exe" --> "SQLite (SQLCipher, FTS5)"
+"ЗПОК-клиент.exe" ..> "API-контейнер" : HTTPS / WSS
+"API-контейнер" --> "PostgreSQL 16"
+"API-контейнер" --> "Файловое хранилище"
+@enduml

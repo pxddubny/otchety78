@@ -1,0 +1,13 @@
+@startuml
+skinparam monochrome true
+[*] --> Sending : создание
+Sending --> Sent : сервер подтвердил
+Sending --> Failed : ошибка отправки
+Sent --> Delivered : доставка получателю
+Delivered --> Read : прочтение
+Failed --> Sending : повтор из outbox
+Read --> [*]
+note right of Sending
+  state = 'sending'
+end note
+@enduml

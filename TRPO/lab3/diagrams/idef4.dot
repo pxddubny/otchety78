@@ -1,0 +1,15 @@
+digraph IDEF4 {
+  rankdir=TB; bgcolor=white; nodesep=0.5; ranksep=0.9;
+  node [shape=record, fontname="DejaVu Sans", fontsize=10];
+  edge [fontname="DejaVu Sans", fontsize=8];
+  label="IDEF4: объектная модель (классы, наследование, агрегация)"; labelloc=t; fontsize=14;
+  Entity [label="{Entity|+id: uuid}"];
+  User [label="{User|+login\n+state}"];
+  Device [label="{Device|+fingerprint}"];
+  Chat [label="{Chat|+type}"];
+  Message [label="{Message|+ciphertext\n+send()}"];
+  Entity -> User [arrowhead=none, label="супертип"];
+  User -> Device [arrowhead=diamond, label="агрегация"];
+  Chat -> Message [arrowhead=diamond, label="агрегация"];
+  User -> Chat [label="participates"];
+}

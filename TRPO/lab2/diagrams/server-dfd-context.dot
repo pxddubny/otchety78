@@ -1,0 +1,19 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD контекстная диаграмма: server часть ЗПОК"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Сотрудник<BR/>(клиент Wails)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E2 [label=<Администратор<BR/>(панель)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E3 [label=<Держатель<BR/>аварийного доступа>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P0 [label=<ЗПОК<BR/>(сервер)>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  E1 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>заявка, логин, пароль, подпись запроса, заявка на перенос; шифртекст, подпись, вложение; создание чата, состав, права участников; поиск пользователя (логин или ФИО)</TD></TR></TABLE>>];
+  P0 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>запрос подтверждения, токен сессии; история (шифртекст), вложение; найденные пользователи, признак «можно написать»; событие WebSocket, системное уведомление</TD></TR></TABLE>>];
+  E2 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>решения по заявкам, роли, приглашения, подтверждения</TD></TR></TABLE>>];
+  P0 -> E2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>уведомление о новой заявке; журнал, состояние сервера</TD></TR></TABLE>>];
+  E3 -> P0 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>аварийная операция</TD></TR></TABLE>>];
+}

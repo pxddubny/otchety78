@@ -1,0 +1,28 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: фрагмент P2 -- 2  Обмен сообщениями"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Сотрудник<BR/>(клиент Wails)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P2 [label=<2  Обмен<BR/>сообщениями>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P4 [label=<4  Уведомления>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P5 [label=<5  Защита информации<BR/>и журналирование>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    D6 [label=<D6 – Сообщения, вложения,<BR/>отметки доставки, реакции>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    D4 [label=<D4 – Чаты, участники>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    D5 [label=<D5 – Версии ключей чата<BR/>и конверты>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    D9 [label=<D9 – Файловое хранилище<BR/>(шифртекст вложений)>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  E1 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст, подпись,<BR/>вложение</TD></TR></TABLE>>];
+  P2 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>история (шифртекст),<BR/>вложение</TD></TR></TABLE>>];
+  P2 -> D6 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>запись сообщения,<BR/>отметки доставки, реакции</TD></TR></TABLE>>];
+  P2 -> D4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>проверка прав<BR/>участника</TD></TR></TABLE>>];
+  P2 -> D5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>проверка версии<BR/>ключа</TD></TR></TABLE>>];
+  P2 -> D9 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст файла</TD></TR></TABLE>>];
+  P2 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>сведения о новом сообщении</TD></TR></TABLE>>];
+  P2 -> P5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>событие отправки</TD></TR></TABLE>>];
+}

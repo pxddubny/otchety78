@@ -1,0 +1,25 @@
+@startuml
+skinparam monochrome true
+actor Employee
+participant "Клиент (Wails)" as Client
+participant "REST API" as API
+database "PostgreSQL" as DB
+participant "WebSocket" as WS
+Employee -> Client : текст сообщения
+Client -> Client : шифрование и подпись
+Client -> API : POST /messages (шифртекст)
+activate API
+API -> DB : проверка прав и версии ключа
+DB --> API : результат проверки
+alt права есть
+  API -> DB : INSERT messages, receipts
+  DB --> API : id сообщения
+  API -> WS : событие new_message
+  WS --> Client : событие WebSocket
+  API --> Client : 201 Created
+else прав нет
+  API --> Client : 403 Forbidden
+end
+deactivate API
+Client --> Employee : статус отправки
+@enduml

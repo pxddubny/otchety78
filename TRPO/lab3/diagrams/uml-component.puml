@@ -1,0 +1,20 @@
+@startuml
+skinparam monochrome true
+component "Клиентский интерфейс Wails" as UI
+component "Модуль шифрования belT СТБ" as Crypto
+component "REST API" as API
+component "WebSocket-сервер" as WS
+component "Процедуры БД" as Proc
+database "PostgreSQL 16" as PG
+database "SQLite + SQLCipher" as Lite
+component "Очередь outbox" as Out
+UI --> Crypto : открытый текст
+Crypto --> API : шифртекст
+API --> Proc
+Proc --> PG
+API --> WS
+WS --> UI
+UI --> Lite
+UI --> Out
+Out --> API : повтор отправки
+@enduml

@@ -1,0 +1,51 @@
+digraph DFD {
+  rankdir=LR; dpi=130; bgcolor=white; splines=spline; nodesep=0.3; ranksep=1.4; pad=0.3;
+  node [fontname="DejaVu Sans", fontsize=11, margin="0.14,0.08"];
+  edge [color="#333333", arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  label="DFD уровня 1: вход, шифрование и синхронизация"; labelloc=t; fontsize=15;
+  { rank=same;
+    E1 [label=<Пользователь<BR/>(сотрудник)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E3 [label=<Операционная система<BR/>(защищённое хранилище,<BR/>системные уведомления)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+    E2 [label=<Сервер ЗПОК<BR/>(REST API, WebSocket)>, shape=box, style=filled, fillcolor="#E1F5FE", color="#0288D1", penwidth=1.8];
+  }
+  { rank=same;
+    P1 [label=<1  Вход, регистрация,<BR/>перенос устройства>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P3 [label=<3  Отправка и приём<BR/>сообщений>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P2 [label=<2  Шифрование, подпись<BR/>и проверка (belT, СТБ)>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P4 [label=<4  Синхронизация<BR/>с сервером>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P7 [label=<7  Контроль ключей<BR/>корреспондентов>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+    P5 [label=<5  Управление чатами<BR/>и участниками>, shape=box, style=filled, fillcolor="#FFF3E0", color="#EF6C00", penwidth=1.8];
+  }
+  { rank=same;
+    L1 [label=<L1 – Учётная запись<BR/>и настройки>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    L2 [label=<L2 – Ключи личности<BR/>и ключи чатов>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    L3 [label=<L3 – Известные пользователи,<BR/>отпечатки ключей, предупреждения>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    L7 [label=<L7 – Очередь отправки>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    L5 [label=<L5 – Сообщения, отметки доставки,<BR/>реакции, FTS-индекс>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+    L4 [label=<L4 – Чаты и участники>, shape=cylinder, style=filled, fillcolor="#E8F5E9", color="#2E7D32", penwidth=1.8];
+  }
+  E1 -> P1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>логин, пароль,<BR/>фраза восстановления</TD></TR></TABLE>>];
+  P1 -> E1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>результат входа</TD></TR></TABLE>>];
+  E3 -> P1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключ локальной БД</TD></TR></TABLE>>];
+  P1 -> E3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>токен сессии<BR/>(в хранилище ОС)</TD></TR></TABLE>>];
+  P1 -> E2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>вход, подпись запроса,<BR/>открытые ключи, заявка</TD></TR></TABLE>>];
+  E2 -> P1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>токен сессии,<BR/>резервный набор ключей</TD></TR></TABLE>>];
+  P1 -> L1 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>учётная запись,<BR/>отпечаток сертификата</TD></TR></TABLE>>];
+  P1 -> L2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключи личности</TD></TR></TABLE>>];
+  P1 -> L3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>профиль<BR/>пользователя</TD></TR></TABLE>>];
+  P3 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>открытый текст,<BR/>вложение</TD></TR></TABLE>>];
+  P2 -> P3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст, имитовставка,<BR/>подпись; результат проверки</TD></TR></TABLE>>];
+  L2 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключи чатов<BR/>и личности</TD></TR></TABLE>>, dir=both];
+  L7 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>очередь</TD></TR></TABLE>>];
+  P4 -> L7 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>результат, ошибка</TD></TR></TABLE>>];
+  P4 -> E2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>REST: отправка, история,<BR/>управление чатами, конверты</TD></TR></TABLE>>];
+  E2 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>события WebSocket,<BR/>шифртекст, конверты</TD></TR></TABLE>>];
+  P4 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>шифртекст, конверты<BR/>ключа чата</TD></TR></TABLE>>];
+  P4 -> L5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>отметки доставки<BR/>и прочтения, порядок</TD></TR></TABLE>>];
+  P4 -> L4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>состав чатов</TD></TR></TABLE>>];
+  P4 -> L3 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>профили<BR/>пользователей</TD></TR></TABLE>>];
+  P4 -> P7 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключи устройств<BR/>корреспондентов</TD></TR></TABLE>>];
+  P5 -> P2 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>ключ нового чата,<BR/>открытые ключи участников</TD></TR></TABLE>>];
+  P2 -> P5 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>конверты ключа чата<BR/>(по одному на участника)</TD></TR></TABLE>>];
+  P5 -> P4 [label=<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2" BGCOLOR="#F2F2F2"><TR><TD>поиск, команда, конверты</TD></TR></TABLE>>];
+}
